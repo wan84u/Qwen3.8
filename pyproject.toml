@@ -1,0 +1,83 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plusvibe-script-agents"
+version = "0.0.0"
+description = "Мультиагентная система генерации и проверки скриптов на LangGraph: дорогой менеджер-планировщик, дешёвый воркер с инструментами, статическая проверка, песочница, human review, SQLite-логи."
+requires-python = ">=3.11"
+# Прямые зависимости зафиксированы точно (pin). pydantic — диапазон при наличии lock.
+dependencies = [
+    # Пины совпадают с фактическим resolve в .venv (проверено pip freeze, 08.11.2026).
+    "langgraph==1.2.20",
+    "langchain-openai==1.7.4",
+    "pydantic>=2.10,<3",
+    "docker==7.2.0",
+    # Чтение .env в dict без побочных эффектов (dotenv_values), без load_dotenv.
+    "python-dotenv==1.2.4",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+    "pytest-cov==7.1.0",
+    "ruff==0.17.4",
+    "mypy==2.4.1",
+    # Официальные стобы для docker (пакет docker не имеет py.typed).
+    "types-docker==7.2.0.20261102",
+]
+
+[tool.setuptools]
+# config.py лежит в корне проекта, не в пакете — явный py-modules.
+py-modules = ["config"]
+packages = [
+    "app",
+    "app.agents",
+    "app.tools",
+    "app.policy",
+    "app.graph",
+    "app.sandbox",
+    "app.storage",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle
+    "F",    # pyflakes
+    "W",    # pycodestyle warnings
+    "I",    # isort
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "SIM",  # flake8-simplify
+    "C4",   # flake8-comprehensions
+]
+ignore = [
+    # SIM300 (Yoda-условия): в assert-ах Yoda-форма читается хуже,
+    # чем «атрибут == литерал»; правило отключаем осознанно.
+    "SIM300",
+]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["config.py", "app", "tests"]
+# Осознанно БЕЗ ignore_missing_imports и без overrides: langgraph/langchain-core/
+# langchain-openai/pydantic/python-dotenv поставляют py.typed, docker покрыт
+# types-docker (dev-зависимость). Если в будущем библиотека без типов реально
+# понадобится — mypy честно ругается, а не молчит.
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    # Требуют реального Docker-демона; обязательны к прогону, но не в CI по умолчанию.
+    "integration: интеграционные тесты, требующие реального Docker",
+    # Требуют реального вызова платного API; по умолчанию не запускаются.
+    "real_api: тесты с реальными вызовами платного API",
+]

@@ -1,0 +1,21 @@
+# Секреты: заполненный .env никогда не коммитится
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Артефакты проекта (имя БД совпадает с RUNS_DB_PATH в config/.env.example)
+workspace/
+runs.db
+
+# Кэши инструментов
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+
+# IDE
+.idea/
