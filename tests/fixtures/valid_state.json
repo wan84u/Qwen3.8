@@ -1,0 +1,72 @@
+{
+  "run_id": "test-run-0001",
+  "task_description": "Собрать скрипт для суммирования колонки price в csv",
+  "manager_plan": {
+    "goal": "Собрать скрипт, который читает csv и печатает сумму колонки price",
+    "constraints": ["только стандартная библиотека"],
+    "steps": [
+      {
+        "action": "Написать парсер csv",
+        "expected_result": "функция read_rows(path)"
+      }
+    ],
+    "acceptance_criteria": ["скрипт запускается без ошибок"],
+    "expected_artifacts": ["sum_price.py"],
+    "suggested_tools": ["write_file"],
+    "risk": {
+      "action_type": "normal_execution",
+      "risk_class": "local_write",
+      "reason": "Локальные файлы"
+    }
+  },
+  "worker_output": "Написал sum_price.py и провёл прогон.",
+  "messages": [],
+  "tool_messages": [
+    {
+      "tool_name": "write_file",
+      "tool_call_id": "call_1",
+      "args": {"path": "sum_price.py"},
+      "risk_class": "local_write",
+      "allowed": true,
+      "result_preview": "written 12 bytes",
+      "iteration": 0
+    }
+  ],
+  "test_results": [
+    {
+      "name": "sandbox_run",
+      "kind": "sandbox",
+      "passed": true,
+      "attempt": 1,
+      "details": "exit 0"
+    }
+  ],
+  "artifacts": [
+    {
+      "path": "sum_price.py",
+      "action": "created",
+      "size_bytes": 12,
+      "sha256": "0123456789abcdef"
+    }
+  ],
+  "warnings": [],
+  "errors": [],
+  "human_feedback": null,
+  "review_approved": false,
+  "review_required": false,
+  "human_review_enabled": false,
+  "action_allowed": true,
+  "policy_reason": "normal_execution, local_write",
+  "critical_action_type": "normal_execution",
+  "revision_count": 0,
+  "tool_iterations": 0,
+  "status": "done",
+  "budget": {
+    "manager_calls": 1,
+    "worker_calls": 1,
+    "tool_calls": 1,
+    "input_tokens": 100,
+    "output_tokens": 50
+  },
+  "final_verdict": null
+}

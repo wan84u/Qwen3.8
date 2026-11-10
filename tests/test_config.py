@@ -2,12 +2,13 @@
 
 Все проверки строят настройки через ``config.build_settings(env_file=...)``
 с явным temp-файлом или ``None`` — настоящий ``.env`` разработчика не читается.
+Герметичность для get_settings() обеспечивает autouse-фикстура
+``hermetic_project_env`` в tests/conftest.py.
 """
 
 from __future__ import annotations
 
 import os
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +17,7 @@ import pytest
 import config
 
 # Все переменные проекта, которые тесты обязаны контролировать.
+# (Герметичность os.environ — в tests/conftest.py, фикстура autouse.)
 _PROJECT_ENV_NAMES: tuple[str, ...] = (
     "PLUSVIBE_API_KEY",
     "BASE_URL",
@@ -41,17 +43,6 @@ _PROJECT_ENV_NAMES: tuple[str, ...] = (
 # При смене дефолтов в config меняется только эта пара констант.
 _DEFAULT_MANAGER_MODEL = "claude-sonnet-5.5"
 _DEFAULT_WORKER_MODEL = "google/gemini-3.8-flash"
-
-
-@pytest.fixture(autouse=True)
-def _hermetic_env(monkeypatch: pytest.MonkeyPatch) -> Iterable[None]:
-    """Сбрасывает ВСЕ переменные проекта и кеш настроек на время каждого теста."""
-    monkeypatch.delenv("PLUSVIBE_API_KEY", raising=False)
-    for name in _PROJECT_ENV_NAMES:
-        monkeypatch.delenv(name, raising=False)
-    config.reset_settings_cache()
-    yield
-    config.reset_settings_cache()
 
 
 def _build() -> config.Settings:
@@ -150,6 +141,119 @@ def test_structured_output_mode_valid(monkeypatch: pytest.MonkeyPatch, raw: str)
 
 
 # ---------------------------------------------------------------------------
+# S6: валидация BASE_URL (http(s)://, хост не пуст, срез "/", "/v1" не трогаем)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("https://plusvibeapi.ru", "https://plusvibeapi.ru"),
+        ("http://plusvibeapi.ru", "http://plusvibeapi.ru"),
+        ("https://plusvibeapi.ru/", "https://plusvibeapi.ru"),
+        ("https://plusvibeapi.ru///", "https://plusvibeapi.ru"),
+        # "/v1" не добавляется и не убирается: срезается только завершающий "/".
+        ("https://plusvibeapi.ru/v1", "https://plusvibeapi.ru/v1"),
+        ("https://plusvibeapi.ru/v1/", "https://plusvibeapi.ru/v1"),
+    ],
+)
+def test_base_url_valid(monkeypatch: pytest.MonkeyPatch, raw: str, expected: str) -> None:
+    monkeypatch.setenv("BASE_URL", raw)
+    assert _build().BASE_URL == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "plusvibeapi.ru",  # без схемы
+        "ftp://plusvibeapi.ru",  # не http(s)
+        "https://",  # пустой хост
+        "https:///",  # пустой хост после слешей
+        "//plusvibeapi.ru",  # без схемы, со слешами
+    ],
+)
+def test_base_url_invalid(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv("BASE_URL", raw)
+    with pytest.raises(ValueError, match="BASE_URL"):
+        _build()
+
+
+# ---------------------------------------------------------------------------
+# S5: валидация SANDBOX_MEMORY_LIMIT (число + b/k/m/g, без учёта регистра)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("raw", ["512m", "1g", "64K", "100b", "512M", "1G", "1024b", "2k"])
+def test_memory_limit_valid(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv("SANDBOX_MEMORY_LIMIT", raw)
+    assert _build().SANDBOX_MEMORY_LIMIT == raw
+
+
+@pytest.mark.parametrize("raw", ["lots", "512", "m", "1.5g", "512mb", "-1m", "abc", "1 g", "1.5m"])
+def test_memory_limit_invalid(monkeypatch: pytest.MonkeyPatch, raw: str) -> None:
+    monkeypatch.setenv("SANDBOX_MEMORY_LIMIT", raw)
+    with pytest.raises(ValueError, match="SANDBOX_MEMORY_LIMIT"):
+        _build()
+
+
+def test_memory_limit_empty_env_is_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Расхождение (докладываем, не подгоняем): пустое ENV-значение = незадано.
+
+    config._resolve_value считает пустое значение незаданным (действует
+    дефолт) — поведение, зафиксированное в
+    test_empty_env_value_falls_back_to_default; до валидатора оно не
+    доходит. Сам валидатор пустую строку ОТКЛОНЯЕТ: если кто-то передаст
+    "" в обход env-уровня, защита сработает.
+    """
+    monkeypatch.setenv("SANDBOX_MEMORY_LIMIT", "")
+    assert _build().SANDBOX_MEMORY_LIMIT == "512m"
+    # уровень валидатора: "" не проходит шаблон ^\\d+[bkmg]$.
+    with pytest.raises(ValueError, match="SANDBOX_MEMORY_LIMIT"):
+        config.Settings.model_validate({"SANDBOX_MEMORY_LIMIT": ""})
+
+
+# ---------------------------------------------------------------------------
+# S7: dotenv_values(interpolate=False) и честный тип env_file (Path | str)
+# ---------------------------------------------------------------------------
+
+
+def test_env_file_no_interpolation(tmp_path: Path) -> None:
+    """${...} в значениях .env не подставляется: значение читается дословно."""
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        "WORKER_MODEL=real-worker\n"
+        "MANAGER_MODEL=ab${WORKER_MODEL}cd\n",  # интерполяции быть не должно
+        encoding="utf-8",
+    )
+    s = config.build_settings(env_file=env_file)
+    assert s.WORKER_MODEL == "real-worker"
+    assert s.MANAGER_MODEL == "ab${WORKER_MODEL}cd"
+
+
+def test_env_file_accepts_str_path(tmp_path: Path) -> None:
+    """env_file: str работает наравне с Path (сигнатура без object)."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("MANAGER_MODEL=model-from-str-path\n", encoding="utf-8")
+    s = config.build_settings(env_file=str(env_file))
+    assert s.MANAGER_MODEL == "model-from-str-path"
+
+
+def test_env_file_unset_uses_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Сентинел: env_file не передан -> читается DEFAULT_ENV_FILE.
+
+    Подставляем DEFAULT_ENV_FILE на tmp-файл с известным значением: если
+    ветка сентинела не сработает, значения из файла не будет. (Кейс
+    env_file=None -> файл не читается вовсе — покрыт
+    test_env_file_none_skips_file_read.)
+    """
+    env_file = tmp_path / "default.env"
+    env_file.write_text("MANAGER_MODEL=model-from-default-env\n", encoding="utf-8")
+    monkeypatch.setattr(config, "DEFAULT_ENV_FILE", env_file)
+    s = config.build_settings()  # env_file не передан — сентинел
+    assert s.MANAGER_MODEL == "model-from-default-env"
+
+
+# ---------------------------------------------------------------------------
 # Пути — абсолютные
 # ---------------------------------------------------------------------------
 
@@ -199,7 +303,7 @@ def test_get_settings_cached_until_reset() -> None:
 
 
 def test_api_key_not_in_repr_or_str(monkeypatch: pytest.MonkeyPatch) -> None:
-    secret = "sk-super-secret-12345"
+    secret = "fake-key-do-not-use"
     monkeypatch.setenv("PLUSVIBE_API_KEY", secret)
     s = _build()
     assert s.PLUSVIBE_API_KEY.get_secret_value() == secret

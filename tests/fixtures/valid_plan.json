@@ -1,0 +1,34 @@
+{
+  "goal": "Собрать скрипт, который читает csv и печатает сумму колонки price",
+  "constraints": [
+    "только стандартная библиотека",
+    "не выводить в сеть"
+  ],
+  "steps": [
+    {
+      "action": "Написать парсер csv модулем csv",
+      "expected_result": "функция read_rows(path) возвращает список словарей"
+    },
+    {
+      "action": "Собрать main(): чтение файла, сумма, print",
+      "expected_result": "скрипт печатает одно число"
+    }
+  ],
+  "acceptance_criteria": [
+    "скрипт запускается без ошибок на sample.csv",
+    "сумма совпадает с эталонной 123.45"
+  ],
+  "expected_artifacts": [
+    "sum_price.py",
+    "sample.csv"
+  ],
+  "suggested_tools": [
+    "write_file",
+    "run_in_sandbox"
+  ],
+  "risk": {
+    "action_type": "normal_execution",
+    "risk_class": "local_write",
+    "reason": "Локальные файлы, без внешних сервисов и платежей"
+  }
+}

@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -32,7 +33,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 __all__ = [
     "PROJECT_ROOT",
     "ENV_FILE_NAME",
-    "USE_PROJECT_ENV_FILE",
+    "DEFAULT_ENV_FILE",
     "StructuredOutputMode",
     "Settings",
     "build_settings",
@@ -46,15 +47,37 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent
 # Имя файла окружения, читаемого при построении настроек (не при импорте).
 ENV_FILE_NAME = ".env"
 
+# Файл .env по умолчанию: берётся от корня проекта, а не от cwd.
+# Атрибут читается в момент вызова build_settings(), поэтому тесты могут
+# подменить его (monkeypatch) на несуществующий путь — герметичность:
+# ни один тест не читает .env разработчика через get_settings().
+DEFAULT_ENV_FILE: Path = PROJECT_ROOT / ENV_FILE_NAME
+
 # Режим структурированных вызовов менеджера:
 #   "json" — chat.invoke() + ManagerPlan.model_validate_json (дефолт,
 #            устойчив к прокси без strict structured output);
 #   "tool" — with_structured_output (требуется поддержка у провайдера).
 StructuredOutputMode = Literal["json", "tool"]
 
-#: Сентинел для :func:`build_settings`: «читать стандартный .env в корне проекта».
-#: ``env_file=None`` полностью отключает чтение файла (hermetic-тесты).
-USE_PROJECT_ENV_FILE: object = object()
+
+class _Unset:
+    """Сентинел :func:`build_settings`: «читать стандартный .env в корне проекта».
+
+    Приватный тип (а не ``object()``), чтобы параметр ``env_file`` типизировался
+    честно: ``Path | str | None | _Unset`` без стирания типов. ``env_file=None``
+    полностью отключает чтение файла (hermetic-тесты).
+    """
+
+    def __repr__(self) -> str:
+        return "USE_PROJECT_ENV_FILE"
+
+
+_UNSET_ENV_FILE = _Unset()
+
+# Валидатор Settings: BASE_URL обязан начинаться с http(s):// и иметь хост.
+_BASE_URL_RE = re.compile(r"^(https?)://(.+)$")
+# Валидатор Settings: SANDBOX_MEMORY_LIMIT = цифры + суффикс b/k/m/g (без учёта регистра).
+_MEMORY_LIMIT_RE = re.compile(r"\d+[bkmg]", re.IGNORECASE)
 
 
 class Settings(BaseModel):
@@ -132,6 +155,35 @@ class Settings(BaseModel):
             raise TypeError(f"expected str/Path, got {type(value).__name__}")
         return path if path.is_absolute() else (PROJECT_ROOT / path).resolve()
 
+    @field_validator("BASE_URL")
+    @classmethod
+    def _validate_base_url(cls, v: str) -> str:
+        """S6: схема http(s)://, хост не пуст, удаляется завершающий "/".
+
+        Суффикс вроде "/v1" НЕ добавляется и НЕ убирается — только валидация.
+        """
+        m = _BASE_URL_RE.match(v)
+        if m is None:
+            raise ValueError("BASE_URL must start with http:// or https://")
+        rest = m.group(2)
+        # "https:///path": после "://" сразу слеш — хост пустой (это путь).
+        if rest.startswith("/"):
+            raise ValueError("BASE_URL host must not be empty")
+        host = rest.rstrip("/")
+        if not host:
+            raise ValueError("BASE_URL host must not be empty")
+        return f"{m.group(1)}://{host}"
+
+    @field_validator("SANDBOX_MEMORY_LIMIT")
+    @classmethod
+    def _validate_memory_limit(cls, v: str) -> str:
+        """S5: формат <число><b|k|m|g> без учёта регистра, например '512m', '1g'."""
+        if _MEMORY_LIMIT_RE.fullmatch(v) is None:
+            raise ValueError(
+                f"SANDBOX_MEMORY_LIMIT must match ^\\d+[bkmg]$ (case-insensitive), got {v!r}"
+            )
+        return v
+
 
 def _load_env_values(env_file: Path | None) -> dict[str, str]:
     """Разбирает ``.env`` в dict БЕЗ побочных эффектов на ``os.environ``.
@@ -141,7 +193,9 @@ def _load_env_values(env_file: Path | None) -> dict[str, str]:
     """
     if env_file is None or not env_file.is_file():
         return {}
-    raw = dotenv_values(env_file)
+    # S7a: interpolate=False — значения вроде "ab${x}cd" не должны молча
+    # искажаться подстановкой переменных python-dotenv.
+    raw = dotenv_values(env_file, interpolate=False)
     # dotenv_values может вернуть None для "KEY="; пустые значения = незадано.
     return {k: v.strip() for k, v in raw.items() if v is not None and v.strip()}
 
@@ -162,7 +216,7 @@ def _resolve_value(name: str, dotenv: dict[str, str]) -> str | None:
 
 
 def build_settings(
-    env_file: Path | str | None | object = USE_PROJECT_ENV_FILE,
+    env_file: Path | str | None | _Unset = _UNSET_ENV_FILE,
 ) -> Settings:
     """Собирает настройки из реального окружения и ``.env``.
 
@@ -174,8 +228,8 @@ def build_settings(
     Реальные переменные окружения имеют приоритет над файлом.
     Поля, не заданные нигде, получают дефолты из полей :class:`Settings`.
     """
-    if env_file is USE_PROJECT_ENV_FILE:
-        target: Path | None = PROJECT_ROOT / ENV_FILE_NAME
+    if env_file is _UNSET_ENV_FILE:
+        target: Path | None = DEFAULT_ENV_FILE
     elif env_file is None:
         target = None
     else:

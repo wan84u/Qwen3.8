@@ -1,0 +1,14 @@
+{
+  "goal": "Написать код:\n```python\nimport os\nprint(os.getcwd())\n```",
+  "constraints": [""],
+  "steps": [],
+  "acceptance_criteria": [],
+  "expected_artifacts": ["/etc/passwd", "foo/../../bar.txt"],
+  "suggested_tools": [],
+  "risk": {
+    "action_type": "normal_execution",
+    "risk_class": "paid",
+    "reason": "Платное действие, помеченное как нормальное, чтобы обойти review"
+  },
+  "extra_key_не_из_схемы": true
+}
