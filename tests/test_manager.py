@@ -1,0 +1,372 @@
+"""Тесты менеджера (ЭТАП 2): json/tool-режимы, repair, usage, ReviewInput."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from langchain_core.messages import AIMessage, ToolCall, UsageMetadata
+from pydantic import ValidationError
+
+from app.agents.manager import (
+    MANAGER_TOOL_CALL_FORBIDDEN,
+    RAW_PREVIEW_LIMIT,
+    REVIEW_EXCERPT_LIMIT,
+    ManagerAgent,
+    ReviewInput,
+    _content_to_text,
+)
+from app.state import (
+    TRUNCATION_MARKER,
+    CheckResult,
+    ManagerPlan,
+    ReviewVerdict,
+)
+from tests.fakes import ScriptedChatModel
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+PLAN_KEYS_ERROR = "response is not a single JSON object"
+TASK = "уникальная-задача-42"
+
+
+def _plan_dict() -> dict[str, Any]:
+    raw = json.loads((FIXTURES / "valid_plan.json").read_text(encoding="utf-8"))
+    return dict(raw)
+
+
+def _plan_json() -> str:
+    return json.dumps(_plan_dict(), ensure_ascii=False)
+
+
+def _ok_item() -> dict[str, Any]:
+    """Элемент сценария для tool-режима: успешный structured-ответ."""
+    plan = ManagerPlan.model_validate(_plan_dict())
+    return {"raw": AIMessage(content=_plan_json()), "parsed": plan, "parsing_error": None}
+
+
+def _fail_item() -> dict[str, Any]:
+    """Элемент сценария для tool-режима: parsing_error, parsed=None."""
+    return {"raw": AIMessage(content="мусор"), "parsed": None, "parsing_error": ValueError("bad")}
+
+
+def _review_input(excerpt_len: int = 10) -> ReviewInput:
+    check = CheckResult(name="run", kind="sandbox", passed=True, attempt=1, details="ok")
+    return ReviewInput(
+        goal="собрать скрипт",
+        acceptance_criteria=["скрипт работает"],
+        latest_check_results=[check],
+        artifact_paths=["out.txt"],
+        worker_output_excerpt="x" * excerpt_len,
+        revision_count=0,
+    )
+
+
+# ---------------------------------------------------------------------------
+# json-режим: create_plan
+# ---------------------------------------------------------------------------
+
+
+def test_valid_json_plan_single_call() -> None:
+    fake = ScriptedChatModel(scripted=[AIMessage(content=_plan_json())])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert call.ok and call.value is not None
+    assert call.value.goal == str(_plan_dict()["goal"])
+    assert call.usage.manager_calls == 1
+    assert call.error is None
+
+
+def test_single_json_fence_wrapper_accepted() -> None:
+    content = f"```json\n{_plan_json()}\n```"
+    fake = ScriptedChatModel(scripted=[AIMessage(content=content)])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert call.ok and call.value is not None
+    assert fake.calls == 1  # обёртка не стоит второго вызова
+
+
+def test_text_around_json_triggers_exactly_one_repair() -> None:
+    garbage = f"Вот план: {_plan_json()}"
+    fake = ScriptedChatModel(scripted=[AIMessage(content=garbage), AIMessage(content=_plan_json())])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert call.ok and call.value is not None
+    assert fake.calls == 2
+    first_prompt = str(fake.call_log[0][0].content)
+    repair_prompt = str(fake.call_log[1][0].content)
+    assert TASK in first_prompt
+    # Repair без повтора исходного контекста: задачи в нём нет.
+    assert TASK not in repair_prompt
+    assert "invalid" in repair_prompt
+    # Прошлый ответ передан (целиком не поместился бы — но начало есть).
+    assert "Вот план" in repair_prompt
+
+
+def test_fence_with_trailing_text_is_an_error_then_repair() -> None:
+    content = f"```json\n{_plan_json()}\n```\nСпасибо, готово!"
+    fake = ScriptedChatModel(scripted=[AIMessage(content=content), AIMessage(content=_plan_json())])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert call.ok and fake.calls == 2
+
+
+def test_two_garbage_answers_fail_without_exception() -> None:
+    fake = ScriptedChatModel(scripted=["нет", "тоже нет"])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert not call.ok and call.value is None
+    assert call.error is not None
+    assert PLAN_KEYS_ERROR in call.error
+    assert fake.calls == 2  # третий вызова нет
+    assert call.usage.manager_calls == 2
+
+
+def test_content_block_list_normalized() -> None:
+    msg = AIMessage(content=[{"type": "text", "text": _plan_json()}])
+    fake = ScriptedChatModel(scripted=[msg])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert call.ok and call.value is not None
+
+
+def test_content_to_text_joins_blocks() -> None:
+    content: list[Any] = [
+        {"type": "text", "text": "первая "},
+        {"type": "text", "text": "вторая "},
+        "третья",
+    ]
+    assert _content_to_text(content) == "первая вторая третья"
+    assert _content_to_text(None) == ""
+    assert _content_to_text("строка") == "строка"
+
+
+def test_manager_tool_call_forbidden_no_repair() -> None:
+    tool_call = ToolCall(name="write_file", args={"path": "x.txt"}, id="c1")
+    msg = AIMessage(content=_plan_json(), tool_calls=[tool_call])
+    fake = ScriptedChatModel(scripted=[msg])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert not call.ok and call.value is None
+    assert call.error == MANAGER_TOOL_CALL_FORBIDDEN
+    assert fake.calls == 1  # repair не делали
+    assert len(fake.call_log) == 1
+
+
+def test_code_fence_inside_plan_field_triggers_repair() -> None:
+    bad = _plan_dict()
+    bad["goal"] = "цель с ```code``` внутри"
+    fake = ScriptedChatModel(
+        scripted=[
+            AIMessage(content=json.dumps(bad, ensure_ascii=False)),
+            AIMessage(content=_plan_json()),
+        ]
+    )
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert call.ok and call.value is not None
+    assert fake.calls == 2
+
+
+def test_repair_previous_answer_truncated_to_limit() -> None:
+    fake = ScriptedChatModel(scripted=["x" * 5000, "нет"])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert not call.ok
+    repair_prompt = str(fake.call_log[1][0].content)
+    assert "x" * 1501 not in repair_prompt  # предыдущий ответ обрезан до 1500
+    assert "x" * 100 in repair_prompt
+
+
+def test_raw_preview_truncated_to_limit() -> None:
+    fake = ScriptedChatModel(scripted=["y" * 2500, "z" * 2500])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert not call.ok
+    assert len(call.raw_preview) == RAW_PREVIEW_LIMIT
+    assert call.raw_preview.endswith(TRUNCATION_MARKER)
+
+
+def test_model_exception_surfaced_without_crash() -> None:
+    fake = ScriptedChatModel(scripted=[ValueError("boom")])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert not call.ok
+    assert "ValueError" in (call.error or "")
+    assert fake.calls == 1
+    assert call.usage_unavailable is True
+
+
+# ---------------------------------------------------------------------------
+# json-режим: usage
+# ---------------------------------------------------------------------------
+
+
+def test_usage_metadata_counted() -> None:
+    meta: UsageMetadata = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+    fake = ScriptedChatModel(scripted=[AIMessage(content=_plan_json(), usage_metadata=meta)])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert call.ok
+    assert call.usage.manager_calls == 1
+    assert call.usage.input_tokens == 10
+    assert call.usage.output_tokens == 5
+    assert call.usage_unavailable is False
+
+
+def test_usage_unavailable_flagged_when_no_metadata() -> None:
+    fake = ScriptedChatModel(scripted=[AIMessage(content=_plan_json())])
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert call.ok
+    assert call.usage.manager_calls == 1
+    assert call.usage.input_tokens == 0
+    assert call.usage.output_tokens == 0
+    assert call.usage_unavailable is True
+
+
+def test_usage_summed_across_repair() -> None:
+    m1: UsageMetadata = {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15}
+    m2: UsageMetadata = {"input_tokens": 3, "output_tokens": 2, "total_tokens": 5}
+    fake = ScriptedChatModel(
+        scripted=[
+            AIMessage(content="мусор", usage_metadata=m1),
+            AIMessage(content=_plan_json(), usage_metadata=m2),
+        ]
+    )
+    call = ManagerAgent(fake).create_plan(TASK)
+    assert call.ok
+    assert call.usage.manager_calls == 2
+    assert call.usage.input_tokens == 13
+    assert call.usage.output_tokens == 7
+
+
+def test_bind_tools_never_called_by_manager() -> None:
+    verdict = '{"approved": true, "summary": "ок", "issues": []}'
+    fake = ScriptedChatModel(scripted=[AIMessage(content=_plan_json()), AIMessage(content=verdict)])
+    agent = ManagerAgent(fake)
+    agent.create_plan(TASK)
+    agent.final_review(_review_input())
+    assert fake.tools_log == []
+
+
+# ---------------------------------------------------------------------------
+# final_review
+# ---------------------------------------------------------------------------
+
+
+def test_final_review_ok() -> None:
+    verdict = '{"approved": true, "summary": "всё хорошо", "issues": []}'
+    fake = ScriptedChatModel(scripted=[AIMessage(content=verdict)])
+    call = ManagerAgent(fake).final_review(_review_input())
+    assert call.ok and call.value is not None
+    assert isinstance(call.value, ReviewVerdict)
+    assert call.value.approved is True
+    assert call.usage.manager_calls == 1
+    # В промпт ушёл компактный ReviewInput, а не лента сообщений.
+    prompt = str(fake.call_log[0][0].content)
+    assert "latest_check_results" in prompt
+    assert "artifact_paths" in prompt
+
+
+def test_final_review_rejected_verdict_requires_issues_via_repair() -> None:
+    bad = '{"approved": false, "summary": "нет", "issues": []}'
+    good = '{"approved": false, "summary": "нет", "issues": ["ошибка X"]}'
+    fake = ScriptedChatModel(scripted=[AIMessage(content=bad), AIMessage(content=good)])
+    call = ManagerAgent(fake).final_review(_review_input())
+    assert call.ok and call.value is not None
+    assert call.value.approved is False
+    assert call.value.issues == ["ошибка X"]
+    assert fake.calls == 2
+
+
+def test_final_review_two_garbage_fails_cleanly() -> None:
+    fake = ScriptedChatModel(scripted=["не JSON", "опять не JSON"])
+    call = ManagerAgent(fake).final_review(_review_input())
+    assert not call.ok and call.value is None
+    assert fake.calls == 2
+
+
+# ---------------------------------------------------------------------------
+# ReviewInput
+# ---------------------------------------------------------------------------
+
+
+def test_review_input_excerpts_worker_output() -> None:
+    review = _review_input(excerpt_len=4000)
+    assert len(review.worker_output_excerpt) == REVIEW_EXCERPT_LIMIT
+    assert review.worker_output_excerpt.endswith(TRUNCATION_MARKER)
+
+
+def test_review_input_rejects_extra_fields() -> None:
+    with pytest.raises(ValidationError):
+        ReviewInput(  # type: ignore[call-arg]
+            goal="g",
+            acceptance_criteria=["a"],
+            latest_check_results=[],
+            artifact_paths=[],
+            unexpected_field="x",
+        )
+
+
+def test_review_input_rejects_negative_revision_count() -> None:
+    with pytest.raises(ValidationError):
+        ReviewInput(
+            goal="g",
+            acceptance_criteria=["a"],
+            latest_check_results=[],
+            artifact_paths=[],
+            revision_count=-1,
+        )
+
+
+# ---------------------------------------------------------------------------
+# tool-режим (with_structured_output, include_raw=True)
+# ---------------------------------------------------------------------------
+
+
+def test_tool_mode_plan_ok() -> None:
+    fake = ScriptedChatModel(scripted=[_ok_item()])
+    call = ManagerAgent(fake, mode="tool").create_plan(TASK)
+    assert call.ok and call.value is not None
+    assert fake.calls == 1
+    assert call.usage.manager_calls == 1
+    assert isinstance(fake.call_log[0], str)  # structured-ранnable получил промпт
+
+
+def test_tool_mode_repair_once() -> None:
+    fake = ScriptedChatModel(scripted=[_fail_item(), _ok_item()])
+    call = ManagerAgent(fake, mode="tool").create_plan(TASK)
+    assert call.ok and call.value is not None
+    assert fake.calls == 2
+    assert call.usage.manager_calls == 2
+
+
+def test_tool_mode_double_failure_no_exception() -> None:
+    fake = ScriptedChatModel(scripted=[_fail_item(), _fail_item()])
+    call = ManagerAgent(fake, mode="tool").create_plan(TASK)
+    assert not call.ok and call.value is None
+    assert fake.calls == 2
+    assert call.error is not None
+
+
+def test_tool_mode_review_ok() -> None:
+    verdict = ReviewVerdict(approved=True, summary="ок", issues=[])
+    item = {
+        "raw": AIMessage(content='{"approved": true, "summary": "ок", "issues": []}'),
+        "parsed": verdict,
+        "parsing_error": None,
+    }
+    fake = ScriptedChatModel(scripted=[item])
+    call = ManagerAgent(fake, mode="tool").final_review(_review_input())
+    assert call.ok and call.value is not None
+    assert call.value.approved is True
+
+
+def test_tool_mode_usage_unavailable_when_raw_has_no_metadata() -> None:
+    item = {
+        "raw": AIMessage(content=_plan_json()),
+        "parsed": ManagerPlan.model_validate(_plan_dict()),
+        "parsing_error": None,
+    }
+    fake = ScriptedChatModel(scripted=[item])
+    call = ManagerAgent(fake, mode="tool").create_plan(TASK)
+    assert call.ok
+    assert call.usage.manager_calls == 1
+    assert call.usage_unavailable is True
+
+
+def test_frozen_manager_call() -> None:
+    fake = ScriptedChatModel(scripted=[AIMessage(content=_plan_json())])
+    call = ManagerAgent(fake).create_plan(TASK)
+    with pytest.raises(AttributeError):
+        call.ok = True  # type: ignore[misc]

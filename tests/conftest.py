@@ -6,14 +6,19 @@
 на несуществующий tmp-путь, поэтому даже дефолтный путь (сентинел)
 файл не находит.
 
-Фикстура с блокировкой сети НАСКОЛЬКО ВОЗМОЖНО сознательно не здесь:
-она появится вместе с первым кодом, который может ходить в сеть (этап 2).
+Сетевая герметичность (этап 2): autouse-фикстура ``no_real_network``
+запрещает любой реальный выход в сеть (socket.connect / getaddrinfo /
+create_connection / http.client), поэтому ни один тест не сможет молча
+закликать реальный API. Исключение — тесты с маркером ``live``
+(регистрация в pyproject; по умолчанию пропускаются, включаются явно:
+``pytest -m live``).
 """
 
 from __future__ import annotations
 
 from collections.abc import Iterable
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 
@@ -42,6 +47,12 @@ PROJECT_ENV_NAMES: tuple[str, ...] = (
     "RUNS_DB_PATH",
 )
 
+_NETWORK_BLOCKED = (
+    "Реальная сеть запрещена в тестах (autouse no_real_network): "
+    "тесты без ключей не ходят в сеть; для реального API используйте "
+    "маркер @pytest.mark.live."
+)
+
 
 @pytest.fixture(autouse=True)
 def hermetic_project_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterable[None]:
@@ -54,3 +65,43 @@ def hermetic_project_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Ite
     config.reset_settings_cache()
     yield
     config.reset_settings_cache()
+
+
+@pytest.fixture(autouse=True)
+def skip_live_by_default(request: pytest.FixtureRequest) -> Iterable[None]:
+    """Тесты ``@pytest.mark.live`` (реальная сеть/API) пропускаются по умолчанию.
+
+    Включаются явно: ``pytest -m live``. Тогда autouse-фикстура срабатывает
+    только на live-тесты, и ``-m live`` их уже отфильтровал — противоречия нет.
+    """
+    if request.node.get_closest_marker("live") is not None:
+        pytest.skip("live-тест: реальный сетевой вызов; запускается только через pytest -m live")
+    yield
+
+
+@pytest.fixture(autouse=True)
+def no_real_network(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterable[None]:
+    """Запрет реальной сети на каждый тест, кроме помеченных ``@pytest.mark.live``.
+
+    Перекрывает основные точки выхода: DNS-решение (getaddrinfo), TCP-
+    соединение (socket.connect и socket.create_connection) и http.client.
+    Тесты с маркером ``live`` не блокируются; они по умолчанию не
+    запускаются (см. pyproject: live-маркер + addopts).
+    """
+    if request.node.get_closest_marker("live") is not None:
+        yield
+        return
+
+    import http.client as http_client
+    import socket
+
+    def _guard(*args: object, **kwargs: object) -> NoReturn:
+        raise AssertionError(_NETWORK_BLOCKED)
+
+    monkeypatch.setattr(socket, "create_connection", _guard)
+    monkeypatch.setattr(socket, "getaddrinfo", _guard)
+    monkeypatch.setattr(socket.socket, "connect", _guard)
+    monkeypatch.setattr(http_client.HTTPConnection, "connect", _guard)
+    yield
