@@ -6,7 +6,7 @@ import json
 from typing import Any
 
 from app.agents import prompts
-from app.state import ManagerPlan
+from app.state import ManagerPlan, ReviewVerdict
 
 
 def test_skeleton_keys_match_model_fields() -> None:
@@ -22,6 +22,19 @@ def test_skeleton_itself_is_a_valid_plan() -> None:
     assert plan.risk.action_type == "normal_execution"
     assert plan.risk.risk_class == "local_write"
     assert plan.steps  # непустой список шагов
+
+
+def test_review_skeleton_keys_match_review_verdict_fields() -> None:
+    """P6: MANAGER_REVIEW_SKELETON — ключи = model_fields(ReviewVerdict) 1:1."""
+    skeleton: dict[str, Any] = json.loads(prompts.MANAGER_REVIEW_SKELETON)
+    assert set(skeleton) == set(ReviewVerdict.model_fields)
+
+
+def test_review_skeleton_is_valid_verdict() -> None:
+    """P6: скелет review сам проходит model_validate (валидные примеры)."""
+    skeleton: dict[str, Any] = json.loads(prompts.MANAGER_REVIEW_SKELETON)
+    verdict = ReviewVerdict.model_validate(skeleton)
+    assert verdict.approved is True
 
 
 def test_manager_prompt_forbids_code_and_tools() -> None:
@@ -77,13 +90,13 @@ def test_all_templates_render_without_key_error() -> None:
     prompts.MANAGER_PLAN_TEMPLATE.format(system="s", schema="sc", task="t")
     prompts.MANAGER_REPAIR_TEMPLATE.format(error="e", previous="p", schema="sc")
     prompts.MANAGER_REVIEW_TEMPLATE.format(system="s", review="r")
-    prompts.WORKER_EXECUTE_TEMPLATE.format(system="", task="t", plan="{}")
+    prompts.WORKER_EXECUTE_TEMPLATE.format(task="t", plan="{}")
     prompts.WORKER_REWORK_TEMPLATE.format(
-        system="", task="t", plan="{}", previous_output="p", errors="e", human_feedback="h"
+        task="t", plan="{}", previous_output="p", errors="e", human_feedback="h"
     )
 
 
-def test_worker_templates_take_system_as_parameter() -> None:
-    """Шаблоны рабочего содержат {system}: агент подставляет '' для user-части."""
-    assert "{system}" in prompts.WORKER_EXECUTE_TEMPLATE
-    assert "{system}" in prompts.WORKER_REWORK_TEMPLATE
+def test_worker_templates_have_no_system_param() -> None:
+    """P7: {system} убран из шаблонов Рабочего — system ходит SystemMessage."""
+    assert "{system}" not in prompts.WORKER_EXECUTE_TEMPLATE
+    assert "{system}" not in prompts.WORKER_REWORK_TEMPLATE

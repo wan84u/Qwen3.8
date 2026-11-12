@@ -22,32 +22,23 @@ from dataclasses import dataclass, field
 
 from langchain_core.language_models import BaseChatModel
 from langchain_core.language_models.base import LanguageModelInput
-from langchain_core.messages import AIMessage, BaseMessage, SystemMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage
 from langchain_core.runnables import Runnable
 from langchain_core.tools import BaseTool
 
 from app.agents import prompts
-from app.state import (
-    TRUNCATION_MARKER,
-    BudgetCounters,
-    ManagerPlan,
-    WorkerResult,
-)
+from app.agents._text import content_to_text, sanitize_data, truncate_text
+from app.state import BudgetCounters, ManagerPlan, WorkerResult
 
 #: Обрезка previous_output в rework-промпте (символы). Не поле Settings.
 REWORK_PREVIOUS_OUTPUT_LIMIT = 3000
 
 
-def _truncate_text(value: str, limit: int) -> str:
-    """Обрезка до limit со стандартным маркером (итоговая длина <= limit)."""
-    if len(value) <= limit:
-        return value
-    return value[: limit - len(TRUNCATION_MARKER)] + TRUNCATION_MARKER
-
-
 def _plan_to_json(plan: ManagerPlan) -> str:
-    """План в компактный JSON (встраивается в промпт Рабочего)."""
-    return plan.model_dump_json(indent=2)
+    """План в компактный JSON для промпта Рабочего (P3: это тоже ДАННЫЕ —
+    значения полей плана, пришедшие от модели/задачи, санитизируются,
+    чтобы 'TASK>>>' внутри goal не ломал разделители)."""
+    return sanitize_data(plan.model_dump_json(indent=2))
 
 
 @dataclass(frozen=True)
@@ -63,6 +54,20 @@ class WorkerStep:
     ai_message: AIMessage
     usage: BudgetCounters = field(default_factory=BudgetCounters)
     usage_unavailable: bool = False
+
+
+class WorkerCallError(RuntimeError):
+    """Ход Рабочего упал исключением (P2).
+
+    Несёт :attr:`usage` — счётчик реального обращения (worker_calls=1;
+    токены 0 и usage_unavailable=True, т.к. ответа нет). Бросается
+    вместо молчаливой потери счётчика: узел на этапе 4 решает, что делать
+    (повтор/blocked), и НЕ теряет факт расхода.
+    """
+
+    def __init__(self, message: str, usage: BudgetCounters) -> None:
+        super().__init__(message)
+        self.usage = usage
 
 
 def _usage_from_message(message: AIMessage) -> tuple[BudgetCounters, bool]:
@@ -107,20 +112,7 @@ def parse_worker_reply(ai_message: AIMessage) -> WorkerResult:
 
 def _ai_text(message: AIMessage) -> str:
     """Текст ответа (content может быть строкой или списком блоков)."""
-    content = message.content
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict):
-                t = block.get("text")
-                if isinstance(t, str):
-                    parts.append(t)
-        return "".join(parts)
-    return str(content)
+    return content_to_text(message.content)
 
 
 class WorkerAgent:
@@ -151,7 +143,7 @@ class WorkerAgent:
         """
         user = self._user_from_template(
             prompts.WORKER_EXECUTE_TEMPLATE,
-            task=plan.goal,
+            task=sanitize_data(plan.goal),
             plan=_plan_to_json(plan),
         )
         return [SystemMessage(content=prompts.WORKER_SYSTEM_PROMPT), user]
@@ -174,39 +166,42 @@ class WorkerAgent:
             prompts.WORKER_REWORK_TEMPLATE,
             task=plan.goal,
             plan=_plan_to_json(plan),
-            previous_output=_truncate_text(previous_output, REWORK_PREVIOUS_OUTPUT_LIMIT),
-            errors="\n".join(f"- {e}" for e in errors) if errors else "(нет)",
-            human_feedback=human_feedback or "(нет)",
+            previous_output=sanitize_data(
+                truncate_text(previous_output, REWORK_PREVIOUS_OUTPUT_LIMIT)
+            ),
+            errors=sanitize_data("\n".join(f"- {e}" for e in errors) if errors else "(нет)"),
+            human_feedback=sanitize_data(human_feedback or "(нет)"),
         )
         return [SystemMessage(content=prompts.WORKER_SYSTEM_PROMPT), user]
 
     @staticmethod
     def _user_from_template(template: str, **fields: str) -> BaseMessage:
-        """User-сообщение из шаблона. Шаблон начинается с {system}, но
-        системный промпт ходит отдельным первым SystemMessage, поэтому
-        подставляем пустую строку и не дублируем его в user-сообщении."""
-        rendered = template.format(system="", **fields)
-        return _HumanMessage(content=rendered.lstrip("\n"))
+        """User-сообщение из шаблона (P7: {system} в шаблонах Рабочего нет)."""
+        return HumanMessage(content=template.format(**fields))
 
     def step(self, messages: list[BaseMessage] | BaseMessage) -> WorkerStep:
-        """Один ход модели (ровно один invoke). Цикл организует граф."""
+        """Один ход модели (ровно один invoke). Цикл организует граф.
+
+        При сбое модели бросает :class:`WorkerCallError` с usage
+        (P2: worker_calls=1 — обращение было реальным; токены неизвестны).
+        """
         if isinstance(messages, BaseMessage):
             messages = [messages]
-        ai_message = self._model.invoke(list(messages))
+        try:
+            ai_message = self._model.invoke(list(messages))
+        except Exception as exc:  # noqa: BLE001 - сетевой/серверный сбой
+            raise WorkerCallError(
+                f"{type(exc).__name__}: {exc}",
+                usage=BudgetCounters(worker_calls=1),
+            ) from exc
         usage, unavail = _usage_from_message(ai_message)
         return WorkerStep(ai_message=ai_message, usage=usage, usage_unavailable=unavail)
-
-
-def _HumanMessage(content: str) -> BaseMessage:
-    """HumanMessage без верхнеуровневого импорта (читаемость публичного API)."""
-    from langchain_core.messages import HumanMessage
-
-    return HumanMessage(content=content)
 
 
 __all__ = [
     "REWORK_PREVIOUS_OUTPUT_LIMIT",
     "WorkerAgent",
+    "WorkerCallError",
     "WorkerStep",
     "parse_worker_reply",
 ]

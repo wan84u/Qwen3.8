@@ -118,13 +118,22 @@ Input:
 {review}
 REVIEW>>>"""
 
+#: Скелет ReviewVerdict для repair-вызова final_review (по аналогии с
+#: MANAGER_PLAN_SKELETON): ключи = model_fields(ReviewVerdict) 1:1,
+#: значения — валидные примеры (скелет сам проходит model_validate — тест).
+MANAGER_REVIEW_SKELETON = """{
+  "approved": true,
+  "summary": "<str>",
+  "issues": ["<str>"]
+}"""
+
 # ---------------------------------------------------------------------------
 # Шаблоны рабочего
 # ---------------------------------------------------------------------------
 
-WORKER_EXECUTE_TEMPLATE = """{system}
-
-Task:
+#: Системный промпт НЕ входит в шаблоны Рабочего (P7): он ходит отдельным
+#: первым SystemMessage (см. WorkerAgent), поэтому здесь только user-часть.
+WORKER_EXECUTE_TEMPLATE = """Task:
 <<<TASK
 {task}
 TASK>>>
@@ -136,9 +145,7 @@ Execute the plan with your tools, then report what was done. If you are
 blocked, reply with a single line "BLOCKED: <reason>"."""
 
 
-WORKER_REWORK_TEMPLATE = """{system}
-
-Task:
+WORKER_REWORK_TEMPLATE = """Task:
 <<<TASK
 {task}
 TASK>>>
@@ -166,6 +173,7 @@ __all__ = [
     "MANAGER_SYSTEM_PROMPT",
     "WORKER_SYSTEM_PROMPT",
     "MANAGER_PLAN_SKELETON",
+    "MANAGER_REVIEW_SKELETON",
     "MANAGER_PLAN_TEMPLATE",
     "MANAGER_REPAIR_TEMPLATE",
     "MANAGER_REVIEW_TEMPLATE",

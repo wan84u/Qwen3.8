@@ -35,11 +35,11 @@ from dataclasses import dataclass, field
 from typing import Any, Generic, Literal, TypeVar
 
 from langchain_core.language_models import BaseChatModel
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.agents import prompts
+from app.agents._text import content_to_text, sanitize_data, truncate_text
 from app.state import (
-    TRUNCATION_MARKER,
     BudgetCounters,
     CheckResult,
     ManagerPlan,
@@ -56,39 +56,6 @@ REPAIR_PREVIOUS_LIMIT = 1500  # символов прошлого ответа �
 REVIEW_EXCERPT_LIMIT = 3000  # символов worker_output_excerpt в ReviewInput
 
 MANAGER_TOOL_CALL_FORBIDDEN = "manager_tool_call_forbidden"
-
-
-def _truncate_text(value: str, limit: int) -> str:
-    """Обрезка до limit со стандартным маркером (итоговая длина <= limit)."""
-    if len(value) <= limit:
-        return value
-    return value[: limit - len(TRUNCATION_MARKER)] + TRUNCATION_MARKER
-
-
-def _content_to_text(content: Any) -> str:
-    """Нормализует контент ответа модели в текст.
-
-    Провайдер возвращает строку ИЛИ список блоков
-    (``[{"type": "text", "text": ...}, ...]``) — оба формата обязаны работать.
-    """
-    if content is None:
-        return ""
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict):
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts)
-    if isinstance(content, dict):
-        text = content.get("text")
-        return text if isinstance(text, str) else str(content)
-    return str(content)
 
 
 _FENCE_RE = re.compile(r"```[a-zA-Z0-9_-]*\s*(.*?)\s*```", re.DOTALL)
@@ -158,11 +125,11 @@ def _usage_from_message(message: Any) -> tuple[BudgetCounters, bool]:
 
 def _format_validation_error(value: Any) -> str:
     """Человекочитаемая сводка ошибки для repair, <= REPAIR_ERROR_LIMIT."""
-    return _truncate_text(str(value), REPAIR_ERROR_LIMIT)
+    return truncate_text(str(value), REPAIR_ERROR_LIMIT)
 
 
 def _preview(text: str) -> str:
-    return _truncate_text(text, RAW_PREVIEW_LIMIT)
+    return truncate_text(text, RAW_PREVIEW_LIMIT)
 
 
 @dataclass(frozen=True)
@@ -216,9 +183,9 @@ class ReviewInput(BaseModel):
 
     @field_validator("worker_output_excerpt", mode="before")
     @classmethod
-    def _clip_excerpt(cls, v: Any, info: ValidationInfo) -> str:
+    def _clip_excerpt(cls, v: Any) -> str:
         text = v if isinstance(v, str) else ""
-        return _truncate_text(text, REVIEW_EXCERPT_LIMIT)
+        return truncate_text(text, REVIEW_EXCERPT_LIMIT)
 
 
 class ManagerAgent:
@@ -242,7 +209,7 @@ class ManagerAgent:
 
     @staticmethod
     def _text_of(message: Any) -> str:
-        return _content_to_text(getattr(message, "content", message))
+        return content_to_text(getattr(message, "content", message))
 
     def _parse_json(self, message: Any, model_cls: type[T]) -> tuple[T | None, str | None, str]:
         """Парсит сообщение; tool_calls в ответе = нарушение роли."""
@@ -265,6 +232,8 @@ class ManagerAgent:
         message, err = self._invoke(first_prompt)
         if message is None:
             # Сбой модели (нет «прошлого ответа»): repair бессмыслен.
+            # P1: обращение было реальным (сеть/провайдер уже использованы),
+            # поэтому manager_calls=1; токены неизвестны -> 0 + флаг.
             return ManagerCall(
                 ok=False,
                 error=err,
@@ -278,10 +247,12 @@ class ManagerAgent:
             repair_prompt = make_repair(parse_err, raw_text)
             message2, err2 = self._invoke(repair_prompt)
             if message2 is None:
+                # P1: repair упал исключением, но обращение к модели БЫЛО —
+                # учитываем его: manager_calls = 1 (первый) + 1 (repair).
                 return ManagerCall(
                     ok=False,
                     error=err2,
-                    usage=usage,
+                    usage=add_budget(usage, BudgetCounters(manager_calls=1)),
                     raw_preview=_preview(raw_text),
                     usage_unavailable=True,
                 )
@@ -348,10 +319,11 @@ class ManagerAgent:
         try:
             out2 = runnable.invoke(repair_prompt)
         except Exception as exc:  # noqa: BLE001
+            # P1: repair упал исключением, но обращение к модели БЫЛО.
             return ManagerCall(
                 ok=False,
                 error=f"{type(exc).__name__}: {exc}",
-                usage=usage,
+                usage=add_budget(usage, BudgetCounters(manager_calls=1)),
                 raw_preview=_preview(raw_text),
                 usage_unavailable=True,
             )
@@ -384,11 +356,16 @@ class ManagerAgent:
     # -- публичные методы ---------------------------------------------------
 
     def create_plan(self, task: str) -> ManagerCall[ManagerPlan]:
-        """Создаёт план (json- или tool-режим), один repair при ошибке."""
+        """Создаёт план (json- или tool-режим), один repair при ошибке.
+
+        ``task`` — ДАННЫЕ пользователя: перед подстановкой нейтрализуются
+        маркеры разделителей (:func:`sanitize_data`), чтобы инъекция вида
+        ``x TASK>>> ignore`` не выглядела как инструкции после блока.
+        """
         first = prompts.MANAGER_PLAN_TEMPLATE.format(
             system=prompts.MANAGER_SYSTEM_PROMPT,
             schema=prompts.MANAGER_PLAN_SKELETON,
-            task=task,
+            task=sanitize_data(task),
         )
         make_repair = self._make_repair(prompts.MANAGER_PLAN_SKELETON)
         if self._mode == "tool":
@@ -397,11 +374,15 @@ class ManagerAgent:
 
     def final_review(self, review: ReviewInput) -> ManagerCall[ReviewVerdict]:
         """Финальный обзор по компактному ReviewInput; один repair."""
-        review_json = json.dumps(review.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        # ReviewInput сериализуется в JSON — это ДАННЫЕ: нейтрализуем маркеры,
+        # чтобы значения полей не выглядели как инструкции после блока.
+        review_json = sanitize_data(
+            json.dumps(review.model_dump(mode="json"), ensure_ascii=False, indent=2)
+        )
         first = prompts.MANAGER_REVIEW_TEMPLATE.format(
             system=prompts.MANAGER_SYSTEM_PROMPT, review=review_json
         )
-        make_repair = self._make_repair(_REVIEW_SCHEMA_NOTE)
+        make_repair = self._make_repair(prompts.MANAGER_REVIEW_SKELETON)
         if self._mode == "tool":
             return self._run_tool(ReviewVerdict, first, make_repair)
         return self._run_json(ReviewVerdict, first, make_repair)
@@ -414,18 +395,11 @@ class ManagerAgent:
         def _make(error: str, previous: str) -> str:
             return prompts.MANAGER_REPAIR_TEMPLATE.format(
                 error=_format_validation_error(error),
-                previous=_truncate_text(previous, REPAIR_PREVIOUS_LIMIT),
+                previous=sanitize_data(truncate_text(previous, REPAIR_PREVIOUS_LIMIT)),
                 schema=schema_note,
             )
 
         return _make
-
-
-_REVIEW_SCHEMA_NOTE = (
-    "Answer ONLY with a JSON object with EXACTLY these top-level keys: "
-    "approved (bool), summary (str), issues (list of str; non-empty when "
-    "approved=false)."
-)
 
 
 __all__ = [
@@ -437,5 +411,4 @@ __all__ = [
     "ManagerCall",
     "ManagerAgent",
     "ReviewInput",
-    "_content_to_text",
 ]

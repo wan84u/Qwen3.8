@@ -44,7 +44,7 @@ class MissingApiKeyError(RuntimeError):
     """
 
 
-def _pick_role_fields(settings: config.Settings, role: Literal["manager", "worker"]) -> str:
+def _model_id_for_role(settings: config.Settings, role: Literal["manager", "worker"]) -> str:
     """ID модели для роли: менеджер — дорогая, воркер — дешёвая."""
     return settings.MANAGER_MODEL if role == "manager" else settings.WORKER_MODEL
 
@@ -70,7 +70,7 @@ def build_chat_model(settings: config.Settings, role: Literal["manager", "worker
         )
 
     return ChatOpenAI(
-        model=_pick_role_fields(settings, role),
+        model=_model_id_for_role(settings, role),
         base_url=settings.BASE_URL,
         # openai_api_key ждёт SecretStr | Callable | None (inspect по 1.7.4):
         # передаём SecretStr, строка ключа не покидает фабрику.

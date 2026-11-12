@@ -1,6 +1,8 @@
 # HANDOFF: состояние проекта
 
-Обновлено: разведка после смены агента (этап 1, закрытие правок).
+Обновлено: этап 3 ЗАКРЫТ (не закоммичен; commit/push — пользователь),
+правки P1–P9 этапа 2 также не закоммичены. ЭТАП 4 НЕ НАЧИНАЕТСЯ до
+«дальше».
 
 ## Цель
 Мультиагент на LangGraph: Менеджер (дорогая модель, без tools) планирует,
@@ -32,29 +34,80 @@ bind_tools только у него) исполняет. Human review опцио
 ## Статус этапов (по факту)
 - Этап 0: принят, закоммичен (9f72f34 "stage 0").
 - Этап 1: закрыт, закоммичен (ae118d5 "stage 1").
-- Этап 2 (агенты и разделение моделей): КОД И ТЕСТЫ ГОТОВЫ, не закоммичен.
+- Этап 2 (агенты и разделение моделей): ЗАКОММИЧЕН (496be1d); правки P1–P9
+  применены поверх, НЕ закоммичены.
   * Код: app/agents/llm.py (фабрика, MAX_RETRIES=1, MissingApiKeyError,
     api_key=SecretStr, timeout-алиас), app/agents/prompts.py (системные
-    промпты EN, валидный скелет, шаблоны с <<<TASK/FEEDBACK>>>),
-    app/agents/manager.py (ManagerAgent, ManagerCall[T] frozen dataclass,
-    ReviewInput extra=forbid, json/tool с одним repair, tool_calls forbidden),
-    app/agents/worker.py (WorkerAgent bind_tools 1 раз, WorkerStep,
-    parse_worker_reply, rework без ленты истории).
-  * Инфраструктура тестов: tests/fakes.py (ScriptedChatModel: сценарий,
-    call_log, tools_log, calls; bind_tools -> self; with_structured_output ->
-    RunnableLambda), tests/conftest.py (no_real_network: socket.connect /
-    socket.socket.connect / getaddrinfo / http.client падают с понятной
-    ошибкой; skip_live_by_default; маркер live в pyproject).
-  * Тесты: test_prompts (скелет = model_fields, скелет валиден, запреты),
-    test_llm (роли, пустой ключ, утечка ключа, значения Settings), test_manager
-    (json: валидный/fence/мусор вокруг/repair=x2/tool_calls forbidden/fence в
-    поле плана/usage+repair/preview/exception; tool: ok/repair/double fail;
-    ReviewInput: excerpt/extra/revision>=0; frozen), test_worker (bind 1 раз,
-    step+usage, parse completed/blocked/tool_calls-raise, execute-форма,
-    rework без истории+обрезка+placeholder, injection), test_static_imports
-    (AST: запрещённые полные пути), test_network_guard (фикстура + live).
-  * Итог: 198 passed, 1 skipped (live по умолчанию); ruff/mypy/format чисто.
-- Этапы 3–8: не начаты.
+    промпты EN, валидный скелет плана и review, шаблоны; {system} из шаблонов
+    Рабочего УБРАН (P7)), app/agents/_text.py (ОБЩИЙ модуль P3/P4:
+    truncate_text / content_to_text / sanitize_data), app/agents/manager.py
+    (ManagerAgent, ManagerCall[T] frozen dataclass, ReviewInput extra=forbid,
+    json/tool с одним repair, tool_calls forbidden; P1: упавший repair
+    учитывается manager_calls=2), app/agents/worker.py (WorkerAgent bind_tools
+    1 раз, WorkerStep, P2: WorkerCallError несёт usage; parse_worker_reply
+    BLOCKED строго заглавными; rework без ленты истории).
+  * P3 sanitize_data: '<<<'->'< <<', '>>>'->'>> >' (пробел внутри маркера);
+    применяется к task, human_feedback, previous_output, errors, previous
+    (repair), review JSON, JSON плана Рабочего.
+  * Тесты: test_prompts (скелеты plan+review = model_fields, оба валидны,
+    запреты, {system} убран), test_llm (роли, пустой ключ, утечка ключа,
+    значения Settings), test_manager (json: валидный/fence/мусор/repair=x2/
+    tool_calls forbidden/fence в поле/usage+repair/preview/exception/пустой
+    ответ/блоки без 'text'/P1-исключения/x2 calls; tool: ok/repair/fail/
+    не-dict элемент; ReviewInput: excerpt/extra/revision>=0; frozen; P3-
+    инъекции task), test_worker (bind 1 раз, step+usage, P2-WorkerCallError,
+    parse completed/blocked/tool_calls-raise, execute-форма, rework без
+    истории+обрезка+placeholder, P3-инъекции task/feedback/previous),
+    test_static_imports (AST: запрещённые полные пути; _text общий и
+    автономный), test_network_guard (фикстура + live).
+  * Итог после P1–P9: 216 passed, 1 skipped (live по умолчанию);
+    ruff/mypy/format чисто.
+- Этап 3 (инструменты и политика доступа): ЗАКРЫТ (не закоммичен).
+  * `app/tools/registry.py`: `ToolSpec` (frozen dataclass: name,
+    description, risk_class: RiskClass, requires_network, tool: BaseTool)
+    и `ToolRegistry` (add/all/get/specs/__len__). add отклоняет: пустое
+    имя, дубль, несовпадение spec.name != tool.name. Реестр НЕ исполняет
+    инструменты (исполнение — tools_node, этап 4).
+  * `app/tools/fs.py`: ReadFileTool/ListFilesTool (read_only) и
+    WriteFileTool (local_write), все requires_network=False, подклассы
+    BaseTool (выбор по langchain-core 1.7.6, проверено импортом: входная
+    схема — из сигнатуры _run; extra-поля work_dir/risk_class/
+    requires_network в схему модели НЕ попадают; ToolException
+    propagates через invoke). work_dir — pydantic-поле, приходит из
+    config (Settings.WORK_DIR, абсолютный). Правила путей — ЕДИНЫЙ
+    источник: импорт app.state._check_relative_path, ValueError ->
+    ToolException; двойная страховка resolved.is_relative_to(work_dir).
+    READ_CHAR_LIMIT=64000 (обрезка с маркером READ_TRUNCATION_MARKER),
+    LIST_MAX_ENTRIES=100 (count/truncated в JSON-ответе). Ответы — JSON
+    (read: path/chars/truncated/content; write: path/bytes; list:
+    pattern/recursive/count/truncated/files). work_dir создаётся при
+    первом обращении; чтение только UTF-8 (не-UTF-8 -> ToolException,
+    fail closed); write перезаписывает (рабочая директория).
+  * `app/tools/shell.py`: RunInSandboxTool — ЗАГЛУШКА, всегда
+    NotImplementedError(SHELL_STUB_REASON) (реальный прогон в Docker —
+    этап 6). risk_class="local_write", requires_network=False (решение
+    3.3': исполнение только в Docker с --network none/ro rootfs/лимитами,
+    без Docker — fail closed, внешнего эффекта нет; external_write/paid
+    зарезервированы за инструментами с реальным внешним эффектом; при
+    смене модели изоляции в sandbox/runner.py — риск пересматривается).
+  * `app/policy/risk.py`: PolicyDecision (frozen dataclass: allowed,
+    review_required, reason, action_type) и decide(action_type,
+    risk_class, human_review_enabled) — чистая функция, 4 правила (см.
+    таблицу в README, 1:1 с tests/test_policy.py, 5x4x2=40 кейсов).
+    Импорт CriticalActionType/RiskClass из app.state (циклов нет).
+  * `app/policy/__init__.py`: экспорт PolicyDecision, decide.
+  * Тесты: tests/test_registry.py (7), tests/test_fs.py (19, включая
+    параметризацию 10 bad-путей: "..", "../secret.txt",
+    "a/../../secret.txt", "/etc/passwd", "\\windows\\system32", "C:foo",
+    "C:\\evil", "a.txt:stream", NUL, пробелы), tests/test_shell.py (3),
+    tests/test_policy.py (47: 40 матрица + normal_execution+external_
+    write->review, normal_execution+paid->deny, чистота, frozen),
+    test_static_imports.py (+5: fs/shell/registry не импортируют
+    app.agents/app.graph; policy/risk.py — app.agents/app.tools/app.graph;
+    policy/__init__.py — то же).
+  * Итог этапа 3: 297 passed, 1 skipped; ruff check/format/mypy strict
+    чисто; покрытие policy/risk.py = 100% (19/19).
+- Этапы 4–8: не начаты.
 
 ### Открытые вопросы этапа 2 (проверено импортом, langchain-openai 1.7.4 /
 langchain-core 1.7.6, pydantic 2.14)
@@ -73,18 +126,59 @@ langchain-core 1.7.6, pydantic 2.14)
    NotImplementedError — ScriptedChatModel переопределяет оба.
 5. Риск для живой проверки: BASE_URL без "/v1" может не сработать у PlusVibe
    (решение: суффикс НЕ добавлять, только валидация).
+6. Открытый вопрос (P7, ожидает решения): менеджерские шаблоны отправляются
+   одним сообщением ({system} в начале MANAGER_PLAN/REVIEW_TEMPLATE). Многие
+   провайдеры кэшируют префикс дешевле, если system ходит ОТДЕЛЬНЫМ
+   SystemMessage. Меняем только по решению пользователя; рабочие шаблоны
+   уже переведены на отдельный SystemMessage.
+7. Решения по итогам правок P1–P9:
+   * MissingApiKeyError — свой класс (в библиотеках его нет), бросается до
+     создания клиента; финально.
+   * BLOCKED — строго заглавными 'BLOCKED:' (промпт фиксирует регистр);
+     lower-case в текущей версии распознаётся upper-проверкой, но
+     removeprefix по исходному регистру даёт префикс в причине. Финально
+     оставить как есть или нормализовать reason — решить на этапе 4.
+   * P8 tool_calls в structured-ответе: в установленной версии
+     with_structured_output(method function_calling) делает
+     bind_tools([schema], tool_choice=tool_name) — модель ПРИНУЖДАЕТСЯ к
+     вызову единственного инструмента-схемы; парсер
+     PydanticToolsParser(first_tool_only=True). В raw-AIMessage любые
+     tool_calls неотличимы без контекста (plain list[dict]); отличать можно
+     только по имени (tool_call['name'] == tool_name схемы). Поведение не
+     менялось (согласование).
 
 ## Git-факты (проверено: git ls-files, git show --stat)
-Коммит 9f72f34 ("stage 0") СОДЕРЖИТ `.env.example`, `app/__init__.py`,
-`tests/__init__.py` (create mode 100644, 15 files, 803 insertions). В
-`git status` они не видны, потому что отслеживаются и не изменены.
-Коммит ae118d5 ("stage 1") — правки блока 1 и S1–S7, config.py, тесты
-config/state (137 passed).
+Коммиты: 9f72f34 ("stage 0", содержит .env.example/app+tests __init__),
+ae118d5 ("stage 1", правки блока 1 и S1–S7, 137 passed), 496be1d ("stage 2",
+агенты + тесты, 198 passed до P-правок).
 
-Сейчас в рабочем дереве (untracked): `app/agents/llm.py`,
-`app/agents/manager.py`, `app/agents/prompts.py`, `app/agents/worker.py`,
-`tests/fakes.py`, `docs/HANDOFF.md`; изменены: `tests/conftest.py`,
-`pyproject.toml`. Коммит/пуш делает пользователь.
+Сейчас в рабочем дереве: правки P1–P9 этапа 2 (новый app/agents/_text.py;
+изменены app/agents/llm.py, manager.py, prompts.py, worker.py, tests/
+test_manager.py, test_worker.py, test_prompts.py, test_static_imports.py)
+ПЛУС этап 3 (новый: app/tools/registry.py, app/tools/fs.py,
+app/tools/shell.py, app/policy/risk.py; изменены app/policy/__init__.py,
+tests/test_static_imports.py; новый: tests/test_registry.py, test_fs.py,
+test_shell.py, test_policy.py; README.md — таблица policy + «как добавить
+инструмент»; этот HANDOFF). Коммит/пуш делает пользователь (этапы 2-правки
+и 3 пока НЕ закоммичены).
+
+## Открытые вопросы этапа 3
+1. Расхождение ТЗ: решение 3.3' (risk_class=local_write, requires_network=
+   False для RunInSandboxTool, обосновано) против пункта 3.6 test_shell
+   ("risk_class external_write; requires_network True"). Реализовано
+   решение 3.3' (явное решение с обоснованием в разделе «РЕШЕНИЯ»);
+   зафиксировано в tests/test_shell.py (docstring) и здесь. Решить
+   нужно до этапа 6 (реальный sandbox).
+2. Базовая линия этапа 3: 216 passed (не 198 из коммита 496be1d) — это
+   закоммиченный stage 2 + не закоммиченные P1–P9, зафиксировано в этом
+   HANDOFF; расхождение с ТЗ этапа 3 не ошибка.
+3. Примечание для этапа 4 (из решения 3.4): action_type берётся из плана
+   менеджера (ManagerPlan.risk.action_type), risk_class каждого вызова —
+   из реестра (registry.get(tool_name).risk_class), а НЕ из оценки
+   менеджера. ToolLogEntry.risk_class заполнять из спеки.
+4. fs.py импортирует приватный app.state._check_relative_path (единый
+   источник правил путей, решение 3.2 «те же правила, что в state.py»);
+   префикс "_" осознанно игнорируется — контракт state.py не меняется.
 
 ## Правки блока 1 — статус
 - 1.1 git: расхождения нет — `.env.example`, `app/__init__.py`,
