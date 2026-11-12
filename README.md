@@ -47,13 +47,51 @@ python -c "import config; print(config.get_settings())"
 _Появится в этапе 4 (сборка графа) + таблица правил политики — в этапе 3,
 1:1 с тестами._
 
+### Политика доступа (этап 3) — таблица решений
+
+`app/policy/risk.decide(action_type, risk_class, human_review_enabled)`;
+решение — по `risk_class` из реестра инструментов (не по оценке менеджера).
+Ячейка = `(allowed, review_required)`. Таблица совпадает 1:1 с
+`tests/test_policy.py` (5 × 4 × 2 = 40 кейсов).
+
+| action_type \ (risk_class, review) | (read_only, off) | (read_only, on) | (local_write, off) | (local_write, on) | (external_write, off) | (external_write, on) | (paid, off) | (paid, on) |
+|---|---|---|---|---|---|---|---|---|
+| concept_review | (True, False) | (True, True) | (True, False) | (True, True) | (False, False) | (True, True) | (False, False) | (True, True) |
+| paid_action_review | (True, False) | (True, True) | (True, False) | (True, True) | (False, False) | (True, True) | (False, False) | (True, True) |
+| external_service_review | (True, False) | (True, True) | (True, False) | (True, True) | (False, False) | (True, True) | (False, False) | (True, True) |
+| large_code_review | (True, False) | (True, True) | (True, False) | (True, True) | (False, False) | (True, True) | (False, False) | (True, True) |
+| normal_execution | (True, False) | (True, False) | (True, False) | (True, False) | (False, False) | (True, True) | (False, False) | (True, True) |
+
+`review` = `human_review_enabled` (off/on). Правила в порядке применения:
+1) `risk_class ∈ {paid, external_write}` и review=off → `(False, False)`;
+2) `risk_class ∈ {paid, external_write}` и review=on → `(True, True)`,
+   независимо от `action_type` (менеджер не может занизить риск);
+3) `action_type=normal_execution` (read_only/local_write) → `(True, False)`;
+4) иначе → `(True, review)`. Ключевой кейс: `normal_execution` +
+`external_write` + review=on → `(True, True)` (покрывается тестом).
+
 ## Запуск
 
 _Появится в этапе 7: `python -m app run|list|show|resume`._
 
 ## Как добавить новый инструмент
 
-_Появится в этапе 3: реестр `app/tools/registry.py`, риск-классы, policy._
+1. Создать подкласс `langchain_core.tools.BaseTool` (см. `app/tools/fs.py`):
+   имя/description, pydantic-поля `work_dir`, `risk_class`,
+   `requires_network`, реализация `_run(...)`; все IO — только внутри
+   `work_dir` (правила путей — `app.state._check_relative_path`), ошибки —
+   `ToolException`.
+2. Обернуть в `ToolSpec` из `app/tools/registry.py`:
+   `ToolSpec(name=..., description=..., risk_class=..., requires_network=..., tool=...)`
+   — `risk_class` берётся из `app.state.RiskClass` и это ЕДИНСТВЕННЫЙ
+   источник риска для policy (решение (б)).
+3. Добавить в реестр: `registry.add(spec)` (дубли и несовпадение
+   `spec.name != tool.name` отклоняются). Рабочий получает инструменты
+   через `registry.all()` → `bind_tools`; `tools_node` (этап 4) находит
+   спеку через `registry.get(name)` и гонит каждый вызов через
+   `app.policy.decide(...)` до исполнения.
+
+Реестр НЕ исполняет инструменты — только хранит спецификации.
 
 ## Как переключить модели
 
