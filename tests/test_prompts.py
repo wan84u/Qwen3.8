@@ -87,9 +87,9 @@ def test_worker_templates_use_explicit_delimiters() -> None:
 
 def test_all_templates_render_without_key_error() -> None:
     """Каждый шаблон рендерится со своими полями (нет опечаток в placeholder'ах)."""
-    prompts.MANAGER_PLAN_TEMPLATE.format(system="s", schema="sc", task="t")
-    prompts.MANAGER_REPAIR_TEMPLATE.format(error="e", previous="p", schema="sc")
-    prompts.MANAGER_REVIEW_TEMPLATE.format(system="s", review="r")
+    prompts.MANAGER_PLAN_TEMPLATE.format(schema="sc", task="t")
+    prompts.MANAGER_REPAIR_TEMPLATE.format(error="e", previous="p", keys="k", schema="sc")
+    prompts.MANAGER_REVIEW_TEMPLATE.format(review="r")
     prompts.WORKER_EXECUTE_TEMPLATE.format(task="t", plan="{}")
     prompts.WORKER_REWORK_TEMPLATE.format(
         task="t", plan="{}", previous_output="p", errors="e", human_feedback="h"
@@ -100,3 +100,29 @@ def test_worker_templates_have_no_system_param() -> None:
     """P7: {system} убран из шаблонов Рабочего — system ходит SystemMessage."""
     assert "{system}" not in prompts.WORKER_EXECUTE_TEMPLATE
     assert "{system}" not in prompts.WORKER_REWORK_TEMPLATE
+
+
+def test_manager_templates_have_no_system_param() -> None:
+    """D: {system} убран из менеджерских шаблонов — system ходит отдельным
+    SystemMessage (как у рабочих); repair-шаблон system не имел и не имеет."""
+    assert "{system}" not in prompts.MANAGER_PLAN_TEMPLATE
+    assert "{system}" not in prompts.MANAGER_REVIEW_TEMPLATE
+    assert "{system}" not in prompts.MANAGER_REPAIR_TEMPLATE
+
+
+def test_repair_template_has_keys_placeholder_not_hardcoded() -> None:
+    """Repair-шаблон не хардкодит ключи: есть плейсхолдер {keys}, жёсткий
+    список план-ключей убран (иначе final_review получал бы противоречивую
+    инструкцию: ключи плана + скелет ReviewVerdict)."""
+    assert "{keys}" in prompts.MANAGER_REPAIR_TEMPLATE
+    assert "goal, constraints" not in prompts.MANAGER_REPAIR_TEMPLATE
+
+
+def test_manager_plan_keys_match_model_fields() -> None:
+    """MANAGER_PLAN_KEYS = model_fields(ManagerPlan) 1:1 (порядок и состав)."""
+    assert prompts.MANAGER_PLAN_KEYS.split(", ") == list(ManagerPlan.model_fields)
+
+
+def test_manager_review_keys_match_review_verdict_fields() -> None:
+    """MANAGER_REVIEW_KEYS = model_fields(ReviewVerdict) 1:1 (порядок и состав)."""
+    assert prompts.MANAGER_REVIEW_KEYS.split(", ") == list(ReviewVerdict.model_fields)

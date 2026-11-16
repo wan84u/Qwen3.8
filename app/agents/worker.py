@@ -88,9 +88,12 @@ def _usage_from_message(message: AIMessage) -> tuple[BudgetCounters, bool]:
 def parse_worker_reply(ai_message: AIMessage) -> WorkerResult:
     """Разбирает текстовый ответ Рабочего (без tool_calls) в WorkerResult.
 
-    * ``"BLOCKED: <причина>"`` -> status=blocked, blocked_reason=причина
-      (output=полный текст).
-    * иначе -> status=completed, output=текст, blocked_reason=None.
+    * ``"BLOCKED: <причина>"`` (строго заглавные) -> status=blocked,
+      blocked_reason=причина (output=полный текст).
+    * иначе (включая любой другой регистр "blocked:"/"Blocked:") ->
+      status=completed, output=текст, blocked_reason=None. Обнаружить
+      lookalike-регистр для предупреждения — :func:`has_blocked_lookalike`
+      (warning ставит узел этапа 4; parse_worker_reply warnings не возвращает).
     * ``artifacts`` всегда пустые: артефакты собирает узел (этап 4) по факту
       изменений в рабочей директории, а не по словам модели.
 
@@ -104,10 +107,20 @@ def parse_worker_reply(ai_message: AIMessage) -> WorkerResult:
         # контракта на этапе 4.
         raise ValueError("parse_worker_reply must not be called on a message with tool_calls")
     stripped = text.strip()
-    if stripped.upper().startswith("BLOCKED:"):
+    if stripped.startswith("BLOCKED:"):
         reason = stripped.removeprefix("BLOCKED:").strip() or "не указана причина"
         return WorkerResult(status="blocked", output=text, blocked_reason=reason)
     return WorkerResult(status="completed", output=text)
+
+
+def has_blocked_lookalike(text: str) -> bool:
+    """True, если текст начинается с "blocked:"/"Blocked:" в НЕ-заглавном
+    регистре (но не "BLOCKED:") — узел этапа 4 по этому флагу добавляет
+    запись в warnings: модель, вероятно, хотела заблокироваться, но нарушила
+    регистр протокола (строгий — только "BLOCKED:", см. parse_worker_reply).
+    """
+    stripped = text.strip()
+    return stripped.lower().startswith("blocked:") and not stripped.startswith("BLOCKED:")
 
 
 def _ai_text(message: AIMessage) -> str:
@@ -164,7 +177,7 @@ class WorkerAgent:
         """
         user = self._user_from_template(
             prompts.WORKER_REWORK_TEMPLATE,
-            task=plan.goal,
+            task=sanitize_data(plan.goal),
             plan=_plan_to_json(plan),
             previous_output=sanitize_data(
                 truncate_text(previous_output, REWORK_PREVIOUS_OUTPUT_LIMIT)
@@ -203,5 +216,6 @@ __all__ = [
     "WorkerAgent",
     "WorkerCallError",
     "WorkerStep",
+    "has_blocked_lookalike",
     "parse_worker_reply",
 ]

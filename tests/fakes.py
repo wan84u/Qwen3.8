@@ -16,6 +16,13 @@
 Один счётчик ``calls`` общий для ``invoke`` (json-режим) и для structured
 вызовов (tool-режим), поэтому ``model.calls`` — это число РЕАЛЬНЫХ обращений
 к «модели», что совпадает с тем, что менеджер складывает в ``manager_calls``.
+
+``_structured_step`` (tool-режим) ведёт себя как ``_generate``: элемент
+сценария-исключение бросает (F1), а list-вход храним в ``call_log`` копией
+(F4: мутация вызовшего списка не меняет лог). ``assert_exhausted`` (F2)
+падает с понятным текстом, если сценарий не довыбран. Модульная функция
+``ai`` (F3) — быстрый ``AIMessage`` для сценариев (usage_metadata ставится
+только при заданных токенах).
 """
 
 from __future__ import annotations
@@ -100,8 +107,45 @@ class ScriptedChatModel(BaseChatModel):
         return RunnableLambda(self._structured_step)
 
     def _structured_step(self, input: Any) -> Any:
-        self.call_log.append(input)
-        return self._consume()
+        # F4: list-вход храним КОПИЕЙ — мутация вызовшего списка после
+        # вызова не меняет call_log (str храним как есть).
+        self.call_log.append(list(input) if isinstance(input, list) else input)
+        item = self._consume()
+        # F1: элемент сценария-исключение бросаем (как в _generate).
+        if isinstance(item, BaseException):
+            raise item
+        return item
+
+    def assert_exhausted(self) -> None:
+        """F2: падает с понятным текстом, если сценарий не довыбран
+        (calls < len(scripted)) — защита от «молча не вызвали модель"."""
+        if self.calls < len(self.scripted):
+            raise AssertionError(
+                f"ScriptedChatModel: scripted not exhausted: {self.calls} call(s) "
+                f"made, {len(self.scripted)} scripted; expected every scripted item "
+                f"to be consumed (missing {len(self.scripted) - self.calls})"
+            )
 
 
-__all__ = ["ScriptedChatModel"]
+def ai(
+    content: str = "",
+    *,
+    tool_calls: Any = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+) -> AIMessage:
+    """F3: быстрый AIMessage для сценариев; usage_metadata ставится только
+    при заданных токенах (input_tokens/output_tokens/total_tokens)."""
+    kwargs: dict[str, Any] = {}
+    if input_tokens is not None or output_tokens is not None:
+        kwargs["usage_metadata"] = {
+            "input_tokens": int(input_tokens or 0),
+            "output_tokens": int(output_tokens or 0),
+            "total_tokens": int(input_tokens or 0) + int(output_tokens or 0),
+        }
+    if tool_calls is not None:
+        kwargs["tool_calls"] = tool_calls
+    return AIMessage(content=content, **kwargs)
+
+
+__all__ = ["ScriptedChatModel", "ai"]

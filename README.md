@@ -79,7 +79,7 @@ _Появится в этапе 7: `python -m app run|list|show|resume`._
 1. Создать подкласс `langchain_core.tools.BaseTool` (см. `app/tools/fs.py`):
    имя/description, pydantic-поля `work_dir`, `risk_class`,
    `requires_network`, реализация `_run(...)`; все IO — только внутри
-   `work_dir` (правила путей — `app.state._check_relative_path`), ошибки —
+   `work_dir` (правила путей — `app.state.check_relative_path`), ошибки —
    `ToolException`.
 2. Обернуть в `ToolSpec` из `app/tools/registry.py`:
    `ToolSpec(name=..., description=..., risk_class=..., requires_network=..., tool=...)`

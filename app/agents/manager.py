@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from typing import Any, Generic, Literal, TypeVar
 
 from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import BaseMessage, HumanMessage, SystemMessage
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.agents import prompts
@@ -200,8 +201,13 @@ class ManagerAgent:
 
     # -- общие примитивы ----------------------------------------------------
 
-    def _invoke(self, prompt: str) -> tuple[Any, str | None]:
-        """Один ``model.invoke``; (AIMessage, None) | (None, error). Не роняет."""
+    def _invoke(self, prompt: str | list[BaseMessage]) -> tuple[Any, str | None]:
+        """Один ``model.invoke``; (AIMessage, None) | (None, error). Не роняет.
+
+        ``prompt`` — строка (repair) ИЛИ список [SystemMessage, HumanMessage]
+        (первый вызов: system отдельным сообщением — стабильный префикс
+        для кэша провайдера).
+        """
         try:
             return self._model.invoke(prompt), None
         except Exception as exc:  # noqa: BLE001 - сетевой/серверный сбой
@@ -225,7 +231,7 @@ class ManagerAgent:
     def _run_json(
         self,
         model_cls: type[T],
-        first_prompt: str,
+        first_prompt: str | list[BaseMessage],
         make_repair: Callable[[str, str], str],
     ) -> ManagerCall[T]:
         """invoke -> parse -> РОВНО ОДИН repair при parse-ошибке. Не роняет."""
@@ -258,7 +264,9 @@ class ManagerAgent:
                 )
             usage2, unavail2 = _usage_from_message(message2)
             usage = add_budget(usage, usage2)  # manager_calls: 1 + 1 = 2
-            unavail = unavail and unavail2
+            # usage был занижен, если usage_metadata отсутствовал хотя бы в
+            # одном из двух обращений (or, не and).
+            unavail = unavail or unavail2
             value, parse_err, raw_text = self._parse_json(message2, model_cls)
 
         if value is None:
@@ -280,7 +288,10 @@ class ManagerAgent:
     # -- tool-режим ---------------------------------------------------------
 
     def _run_tool(
-        self, model_cls: type[T], first_prompt: str, make_repair: Callable[[str, str], str]
+        self,
+        model_cls: type[T],
+        first_prompt: str | list[BaseMessage],
+        make_repair: Callable[[str, str], str],
     ) -> ManagerCall[T]:
         """with_structured_output(include_raw=True) -> dict(raw/parsed/parsing_error)."""
         runnable = self._model.with_structured_output(model_cls, include_raw=True)
@@ -336,7 +347,9 @@ class ManagerAgent:
             else (BudgetCounters(manager_calls=1), True)
         )
         usage = add_budget(usage, usage2)
-        unavail = unavail and unavail2
+        # usage был занижен, если usage_metadata отсутствовал хотя бы в
+        # одном из двух обращений (or, не and).
+        unavail = unavail or unavail2
         if parsed2 is not None:
             return ManagerCall(
                 value=parsed2,
@@ -358,44 +371,64 @@ class ManagerAgent:
     def create_plan(self, task: str) -> ManagerCall[ManagerPlan]:
         """Создаёт план (json- или tool-режим), один repair при ошибке.
 
+        Первый вызов — [SystemMessage(MANAGER_SYSTEM_PROMPT), HumanMessage(
+        шаблон без system)]: стабильный префикс для кэша провайдера.
         ``task`` — ДАННЫЕ пользователя: перед подстановкой нейтрализуются
         маркеры разделителей (:func:`sanitize_data`), чтобы инъекция вида
         ``x TASK>>> ignore`` не выглядела как инструкции после блока.
         """
-        first = prompts.MANAGER_PLAN_TEMPLATE.format(
-            system=prompts.MANAGER_SYSTEM_PROMPT,
-            schema=prompts.MANAGER_PLAN_SKELETON,
-            task=sanitize_data(task),
-        )
-        make_repair = self._make_repair(prompts.MANAGER_PLAN_SKELETON)
+        first: list[BaseMessage] = [
+            SystemMessage(content=prompts.MANAGER_SYSTEM_PROMPT),
+            HumanMessage(
+                content=prompts.MANAGER_PLAN_TEMPLATE.format(
+                    schema=prompts.MANAGER_PLAN_SKELETON,
+                    task=sanitize_data(task),
+                )
+            ),
+        ]
+        make_repair = self._make_repair(prompts.MANAGER_PLAN_SKELETON, prompts.MANAGER_PLAN_KEYS)
         if self._mode == "tool":
             return self._run_tool(ManagerPlan, first, make_repair)
         return self._run_json(ManagerPlan, first, make_repair)
 
     def final_review(self, review: ReviewInput) -> ManagerCall[ReviewVerdict]:
-        """Финальный обзор по компактному ReviewInput; один repair."""
+        """Финальный обзор по компактному ReviewInput; один repair.
+
+        Первый вызов — [SystemMessage(MANAGER_SYSTEM_PROMPT), HumanMessage(
+        шаблон без system)] (тот же стабильный префикс, что в create_plan).
+        """
         # ReviewInput сериализуется в JSON — это ДАННЫЕ: нейтрализуем маркеры,
         # чтобы значения полей не выглядели как инструкции после блока.
         review_json = sanitize_data(
             json.dumps(review.model_dump(mode="json"), ensure_ascii=False, indent=2)
         )
-        first = prompts.MANAGER_REVIEW_TEMPLATE.format(
-            system=prompts.MANAGER_SYSTEM_PROMPT, review=review_json
+        first: list[BaseMessage] = [
+            SystemMessage(content=prompts.MANAGER_SYSTEM_PROMPT),
+            HumanMessage(content=prompts.MANAGER_REVIEW_TEMPLATE.format(review=review_json)),
+        ]
+        make_repair = self._make_repair(
+            prompts.MANAGER_REVIEW_SKELETON, prompts.MANAGER_REVIEW_KEYS
         )
-        make_repair = self._make_repair(prompts.MANAGER_REVIEW_SKELETON)
         if self._mode == "tool":
             return self._run_tool(ReviewVerdict, first, make_repair)
         return self._run_json(ReviewVerdict, first, make_repair)
 
     @staticmethod
-    def _make_repair(schema_note: str) -> Callable[[str, str], str]:
+    def _make_repair(schema_note: str, keys: str) -> Callable[[str, str], str]:
         """Фабрика repair-промпта: сводка ошибки + прошлый ответ, без
-        повтора исходного контекста (задачи/плана/review-входа)."""
+        повтора исходного контекста (задачи/плана/review-входа).
+
+        ``keys`` — список топ-уровневых ключей ожидаемой модели
+        (MANAGER_PLAN_KEYS для create_plan, MANAGER_REVIEW_KEYS для
+        final_review): подставляется в {keys} MANAGER_REPAIR_TEMPLATE —
+        единый шаблон не перечисляет ключи жёстко (иначе для review
+        инструкция противоречива)."""
 
         def _make(error: str, previous: str) -> str:
             return prompts.MANAGER_REPAIR_TEMPLATE.format(
                 error=_format_validation_error(error),
                 previous=sanitize_data(truncate_text(previous, REPAIR_PREVIOUS_LIMIT)),
+                keys=keys,
                 schema=schema_note,
             )
 

@@ -1,8 +1,12 @@
 # HANDOFF: состояние проекта
 
-Обновлено: этап 3 ЗАКРЫТ (не закоммичен; commit/push — пользователь),
-правки P1–P9 этапа 2 также не закоммичены. ЭТАП 4 НЕ НАЧИНАЕТСЯ до
-«дальше».
+Обновлено: этап 3 ЗАКОММИЧЕН (bca6756); stage 2 fixes закоммичен (009effb).
+Коммиты: 9f72f34 (stage 0), ae118d5 (stage 1), 496be1d (stage 2),
+009effb (stage 2 fixes), bca6756 (stage 3). pre-stage-4 fixes (A–H) и
+доработка после pre-stage-4 — в рабочем дереве, коммита НЕТ («commit <HASH>»
+из задания отсутствует в git: git log --all = 5 коммитов, reflog заканчивается
+bca6756, stash пуст, в HEAD нет признаков A–H — проверено); хэш вписать после
+коммита пользователя. ЭТАП 4 НЕ НАЧИНАЕТСЯ до «дальше».
 
 ## Цель
 Мультиагент на LangGraph: Менеджер (дорогая модель, без tools) планирует,
@@ -28,14 +32,28 @@ bind_tools только у него) исполняет. Human review опцио
 - Структурированный вывод менеджера: режим json по умолчанию, один repair.
 - Сериализация чекпоинтера: allowlist STATE_SERDE_TYPES.
 - Лимиты: MAX_REVISIONS=3, MAX_TOOL_ITERATIONS=8, счётчики раздельные.
-- manager_calls за прогон: 1 на план + не более 1 на final_review.
+- manager_calls за прогон: 1 на план + не более 1 на final_review;
+  tool_calls у менеджера запрещены (ok=False, manager_tool_call_forbidden).
 - Песочница: только Docker, без Docker отказ (fail closed).
+- System ходит отдельным SystemMessage у ОБЕИХ агентов (рабочие шаблоны —
+  P7, менеджерские — pre-stage-4, решение пользователя). Repair-вызов
+  менеджера — ОДИН HumanMessage по MANAGER_REPAIR_TEMPLATE БЕЗ system
+  (осознанно, минимальная правка).
+- BLOCKED — строго заглавные 'BLOCKED:'; любой другой регистр = обычный
+  вывод (status=completed) + has_blocked_lookalike() — узел этапа 4 по ней
+  добавляет запись в warnings (parse_worker_reply warnings не возвращает).
+- app.state.check_relative_path — ПУБЛИЧНАЯ (в __all__), единый источник
+  правил путей для state.py и app/tools/fs.py.
+- usage_unavailable = True, если usage_metadata отсутствовал хотя бы в одном
+  из двух обращений repair-сценария (or, не and); sanitize_data идёт до
+  неподвижной точки (в результате "<<<"/">>>" нет даже в строках из n
+  угловых скобок).
 
 ## Статус этапов (по факту)
 - Этап 0: принят, закоммичен (9f72f34 "stage 0").
 - Этап 1: закрыт, закоммичен (ae118d5 "stage 1").
 - Этап 2 (агенты и разделение моделей): ЗАКОММИЧЕН (496be1d); правки P1–P9
-  применены поверх, НЕ закоммичены.
+  закоммичены (009effb "stage 2 fixes").
   * Код: app/agents/llm.py (фабрика, MAX_RETRIES=1, MissingApiKeyError,
     api_key=SecretStr, timeout-алиас), app/agents/prompts.py (системные
     промпты EN, валидный скелет плана и review, шаблоны; {system} из шаблонов
@@ -62,7 +80,7 @@ bind_tools только у него) исполняет. Human review опцио
     автономный), test_network_guard (фикстура + live).
   * Итог после P1–P9: 216 passed, 1 skipped (live по умолчанию);
     ruff/mypy/format чисто.
-- Этап 3 (инструменты и политика доступа): ЗАКРЫТ (не закоммичен).
+- Этап 3 (инструменты и политика доступа): ЗАКРЫТ, ЗАКОММИЧЕН (bca6756 "stage 3").
   * `app/tools/registry.py`: `ToolSpec` (frozen dataclass: name,
     description, risk_class: RiskClass, requires_network, tool: BaseTool)
     и `ToolRegistry` (add/all/get/specs/__len__). add отклоняет: пустое
@@ -75,7 +93,7 @@ bind_tools только у него) исполняет. Human review опцио
     requires_network в схему модели НЕ попадают; ToolException
     propagates через invoke). work_dir — pydantic-поле, приходит из
     config (Settings.WORK_DIR, абсолютный). Правила путей — ЕДИНЫЙ
-    источник: импорт app.state._check_relative_path, ValueError ->
+    источник: импорт app.state.check_relative_path, ValueError ->
     ToolException; двойная страховка resolved.is_relative_to(work_dir).
     READ_CHAR_LIMIT=64000 (обрезка с маркером READ_TRUNCATION_MARKER),
     LIST_MAX_ENTRIES=100 (count/truncated в JSON-ответе). Ответы — JSON
@@ -107,6 +125,47 @@ bind_tools только у него) исполняет. Human review опцио
     policy/__init__.py — то же).
   * Итог этапа 3: 297 passed, 1 skipped; ruff check/format/mypy strict
     чисто; покрытие policy/risk.py = 100% (19/19).
+- pre-stage-4 fixes (в рабочем дереве; коммита НЕТ — см. «Git-факты»):
+   * A: build_rework_messages: task=sanitize_data(plan.goal) (ранее raw goal);
+     тест: маркеры '<<<'/'>>>' в goal не добавляют сырых разделителей сверх
+     шаблона (тест падает на старом коде — проверено).
+   * B: app.state.check_relative_path — ПУБЛИЧНАЯ (бывшая приватная функция
+     переименована, добавлена в __all__, вызовы в Artifact._path и
+     ManagerPlan._artifacts обновлены, алиаса нет); импорт и docstring в
+     app/tools/fs.py, README, HANDOFF — обновлены; grep по репо = 0.
+   * C: parse_worker_reply: blocked только при stripped.startswith("BLOCKED:")
+     (без .upper()); причина = removeprefix(...).strip() or "не указана причина";
+     любой другой регистр = status=completed. Новая публичная
+     has_blocked_lookalike(text) (в __all__) — True для "blocked:"/"Blocked:";
+     warning ставит узел этапа 4.
+   * D: менеджер — system отдельным SystemMessage: {system} убран из
+     MANAGER_PLAN_TEMPLATE и MANAGER_REVIEW_TEMPLATE; create_plan и
+     final_review (json И tool) отправляют [SystemMessage(MANAGER_SYSTEM_PROMPT),
+     HumanMessage(шаблон)] — стабильный префикс для кэша. Repair-вызов НЕ
+     менять: остаётся одним HumanMessage по MANAGER_REPAIR_TEMPLATE без system
+     (осознанно, минимальная правка). _invoke и runnable.invoke принимают
+     str | list[BaseMessage].
+   * E: tests/fakes.py: F1 _structured_step бросает элемент-исключение (как
+     _generate); F2 assert_exhausted() (понятный текст при calls < len(scripted));
+     F3 модульная ai(content, *, tool_calls, input_tokens, output_tokens) ->
+     AIMessage (usage_metadata только при токенах), в __all__; F4 call_log
+     хранит копия list-входа. Новый tests/test_fakes.py (6 тестов).
+     test_manager: +"tool-режим: исключение на первом вызове" (F1, calls=1,
+     manager_calls=1); "исключение на repair" (test_tool_mode_failed_repair_*,
+     manager_calls=2) уже был.
+   * G: repair-промпт без жёстких ключей: в MANAGER_REPAIR_TEMPLATE —
+     плейсхолдер {keys}, новые константы MANAGER_PLAN_KEYS /
+     MANAGER_REVIEW_KEYS (порядок 1:1 с model_fields, тест); create_plan
+     передаёт план-ключи, final_review — ключи вердикта (иначе инструкция
+     противоречива: план-ключи + скелет ReviewVerdict). Тесты: repair-запрос
+     в call_log[1] (json и tool) несёт свои ключи.
+   * H: запасная причина BLOCKED — ровно "не указана причина" (именительный),
+     исправлено в worker.py, test_worker.py, HANDOFF.
+   * Тесты: test_worker (rework-task инъекция; BLOCKED регистры + lookalike),
+     test_manager (SystemMessage/HumanMessage формы, стабильный префикс, tool-
+     режим; call_log читается как список), test_prompts ({system} нет и у
+     менеджерских шаблонов), test_fakes (F1–F4).
+   * F: этот HANDOFF.
 - Этапы 4–8: не начаты.
 
 ### Открытые вопросы этапа 2 (проверено импортом, langchain-openai 1.7.4 /
@@ -126,18 +185,22 @@ langchain-core 1.7.6, pydantic 2.14)
    NotImplementedError — ScriptedChatModel переопределяет оба.
 5. Риск для живой проверки: BASE_URL без "/v1" может не сработать у PlusVibe
    (решение: суффикс НЕ добавлять, только валидация).
-6. Открытый вопрос (P7, ожидает решения): менеджерские шаблоны отправляются
-   одним сообщением ({system} в начале MANAGER_PLAN/REVIEW_TEMPLATE). Многие
-   провайдеры кэшируют префикс дешевле, если system ходит ОТДЕЛЬНЫМ
-   SystemMessage. Меняем только по решению пользователя; рабочие шаблоны
-   уже переведены на отдельный SystemMessage.
+6. ЗАКРЫТО (pre-stage-4, решение пользователя): {system} из
+   MANAGER_PLAN/REVIEW_TEMPLATE УБРАН — system ходит отдельным первым
+   SystemMessage (стабильный префикс для кэша провайдера); create_plan и
+   final_review отправляют [SystemMessage, HumanMessage]. Repair-вызов —
+   без system (один HumanMessage по MANAGER_REPAIR_TEMPLATE, осознанно,
+   минимальная правка). Рабочие шаблоны уже были на отдельном SystemMessage
+   (P7).
 7. Решения по итогам правок P1–P9:
    * MissingApiKeyError — свой класс (в библиотеках его нет), бросается до
      создания клиента; финально.
-   * BLOCKED — строго заглавными 'BLOCKED:' (промпт фиксирует регистр);
-     lower-case в текущей версии распознаётся upper-проверкой, но
-     removeprefix по исходному регистру даёт префикс в причине. Финально
-     оставить как есть или нормализовать reason — решить на этапе 4.
+   * BLOCKED — ЗАКРЫТО (pre-stage-4, решение пользователя): строго
+     заглавными 'BLOCKED:' (промпт фиксирует регистр); любой другой регистр
+     ("blocked:"/"Blocked:") = обычный вывод (status=completed) + публичная
+     has_blocked_lookalike() (app/agents/worker.py, в __all__) — узел этапа
+     4 по ней добавляет запись в warnings; parse_worker_reply warnings не
+     возвращает. Пустая причина -> "не указана причина".
    * P8 tool_calls в structured-ответе: в установленной версии
      with_structured_output(method function_calling) делает
      bind_tools([schema], tool_choice=tool_name) — модель ПРИНУЖДАЕТСЯ к
@@ -150,17 +213,26 @@ langchain-core 1.7.6, pydantic 2.14)
 ## Git-факты (проверено: git ls-files, git show --stat)
 Коммиты: 9f72f34 ("stage 0", содержит .env.example/app+tests __init__),
 ae118d5 ("stage 1", правки блока 1 и S1–S7, 137 passed), 496be1d ("stage 2",
-агенты + тесты, 198 passed до P-правок).
+агенты + тесты, 198 passed до P-правок), 009effb ("stage 2 fixes", правки
+P1–P9), bca6756 ("stage 3", инструменты и политика; bca6756 — amend от
+6ef959b: diff 6ef959b..bca6756 = только удаление scratch-файлов _r1.txt/
+_r2.txt и строка в .gitignore, т.е. по содержанию — ТОЛЬКО stage 3). Коммита
+pre-stage-4 fixes в репозитории НЕТ: git log --all = 5 коммитов, reflog
+заканчивается bca6756, stash пуст; в bca6756 нет признаков A–H.
 
-Сейчас в рабочем дереве: правки P1–P9 этапа 2 (новый app/agents/_text.py;
-изменены app/agents/llm.py, manager.py, prompts.py, worker.py, tests/
-test_manager.py, test_worker.py, test_prompts.py, test_static_imports.py)
-ПЛУС этап 3 (новый: app/tools/registry.py, app/tools/fs.py,
-app/tools/shell.py, app/policy/risk.py; изменены app/policy/__init__.py,
-tests/test_static_imports.py; новый: tests/test_registry.py, test_fs.py,
-test_shell.py, test_policy.py; README.md — таблица policy + «как добавить
-инструмент»; этот HANDOFF). Коммит/пуш делает пользователь (этапы 2-правки
-и 3 пока НЕ закоммичены).
+Сейчас в рабочем дереве (готово к коммиту пользователя, хэша нет — все
+правки одним мини-коммитом, <HASH>): (1) pre-stage-4 fixes A–H:
+app/agents/worker.py (A, C), app/state.py (B), app/tools/fs.py (B),
+app/agents/prompts.py (D, G), app/agents/manager.py (D, G), tests/fakes.py
+(E), новый tests/test_fakes.py, обновлены tests/test_worker.py,
+test_manager.py, test_prompts.py, README.md (B); (2) доработка после
+pre-stage-4: app/agents/_text.py (sanitize_data — до неподвижной точки),
+app/agents/manager.py (usage_unavailable: unavail or unavail2 в json- и
+tool-ветках), tests/test_manager.py (3 кейса usage json+tool: True/True/
+False; в 4 тестах repair-{keys} — assert MANAGER_*_KEYS), новый
+tests/test_text.py (n скобок n=1..9 ±TASK/x, <<<<<TASK/HUMAN_FEEDBACK>>>>>,
+идемпотентность, одиночные маркеры); (3) этот HANDOFF (F). Коммит/пуш делает
+пользователь.
 
 ## Открытые вопросы этапа 3
 1. Расхождение ТЗ: решение 3.3' (risk_class=local_write, requires_network=
@@ -170,15 +242,16 @@ test_shell.py, test_policy.py; README.md — таблица policy + «как д
    зафиксировано в tests/test_shell.py (docstring) и здесь. Решить
    нужно до этапа 6 (реальный sandbox).
 2. Базовая линия этапа 3: 216 passed (не 198 из коммита 496be1d) — это
-   закоммиченный stage 2 + не закоммиченные P1–P9, зафиксировано в этом
-   HANDOFF; расхождение с ТЗ этапа 3 не ошибка.
+   закоммиченный stage 2 + правки P1–P9 (сейчас тоже закоммичены, 009effb),
+   зафиксировано в этом HANDOFF; расхождение с ТЗ этапа 3 не ошибка.
 3. Примечание для этапа 4 (из решения 3.4): action_type берётся из плана
    менеджера (ManagerPlan.risk.action_type), risk_class каждого вызова —
    из реестра (registry.get(tool_name).risk_class), а НЕ из оценки
    менеджера. ToolLogEntry.risk_class заполнять из спеки.
-4. fs.py импортирует приватный app.state._check_relative_path (единый
-   источник правил путей, решение 3.2 «те же правила, что в state.py»);
-   префикс "_" осознанно игнорируется — контракт state.py не меняется.
+4. ЗАКРЫТО (pre-stage-4): fs.py импортирует публичный
+   app.state.check_relative_path (единый источник правил путей, решение 3.2
+   «те же правила, что в state.py»); функция объявлена публичной и добавлена
+   в __all__.
 
 ## Правки блока 1 — статус
 - 1.1 git: расхождения нет — `.env.example`, `app/__init__.py`,
@@ -208,7 +281,7 @@ test_shell.py, test_policy.py; README.md — таблица policy + «как д
   (сентинел `_Unset`, без `object`) — сделано.
 
 ## Правила работы
-- Работа по этапам: после каждого этапа стоп и отчёт; этап 2 не начинать без
+- Работа по этапам: после каждого этапа стоп и отчёт; этап 4 не начинать без
   «дальше».
 - Тесты без сети и ключей; реальный API не вызывать.
 - Новые зависимости только с согласования; сигнатуры библиотек проверять

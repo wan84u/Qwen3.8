@@ -6,7 +6,7 @@ langchain-core 1.7.6: сигнатура subclass/``_run`` + pydantic-поля
 ``work_dir``/``risk_class``/``requires_network`` проверены импортом;
 входная схема строится только из сигнатуры ``_run``).
 
-Правила путей — ЕДИНЫЙ источник: ``app.state._check_relative_path``
+Правила путей — ЕДИНЫЙ источник: ``app.state.check_relative_path``
 (импортируем, не дублируем): относительный путь; не абсолютный
 (``/``, ``\\``); без ``".."``-сегментов; без двоеточий (ловит ``C:foo``,
 NTFS-alternate streams); без управляющих символов (ord < 32).
@@ -24,7 +24,7 @@ from pathlib import Path
 
 from langchain_core.tools import BaseTool, ToolException
 
-from app.state import RiskClass, _check_relative_path
+from app.state import RiskClass, check_relative_path
 
 __all__ = [
     "READ_CHAR_LIMIT",
@@ -52,13 +52,13 @@ _FS_WRITE_RISK: RiskClass = "local_write"
 
 
 def _validate_relative_path(name: str, value: str) -> str:
-    """Правила ``app.state._check_relative_path`` (единый источник).
+    """Правила ``app.state.check_relative_path`` (единый источник).
 
     ``ValueError`` хелпера конвертируется в :class:`ToolException`:
     для модели это читаемый отказ вызова, а не исключение графа.
     """
     try:
-        return _check_relative_path(name, value)
+        return check_relative_path(name, value)
     except ValueError as exc:
         raise ToolException(str(exc)) from exc
 

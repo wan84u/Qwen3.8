@@ -76,8 +76,7 @@ MANAGER_PLAN_SKELETON = """{
 # Шаблоны менеджера ({...} подставит str.format; литеральные {} только в JSON-примерах)
 # ---------------------------------------------------------------------------
 
-MANAGER_PLAN_TEMPLATE = """{system}
-
+MANAGER_PLAN_TEMPLATE = """\
 Create a plan for the task below. Answer ONLY with a JSON object with EXACTLY
 these top-level keys: goal, constraints, steps, acceptance_criteria,
 expected_artifacts, suggested_tools, risk.
@@ -101,14 +100,22 @@ Your previous answer (max 1500 chars):
 PREVIOUS>>>
 
 Answer again with ONLY a JSON object with EXACTLY these top-level keys:
-goal, constraints, steps, acceptance_criteria, expected_artifacts,
-suggested_tools, risk. No code, no markdown, no extra text.
+{keys}. No code, no markdown, no extra text.
 Schema:
 {schema}"""
 
+#: Ключи ManagerPlan в порядке model_fields (1:1, проверено тестом
+# test_prompts): подставляются в {keys} MANAGER_REPAIR_TEMPLATE при repair
+# create_plan (жесткий список убран из шаблона — для final_review подставляются
+# MANAGER_REVIEW_KEYS, иначе инструкция противоречива).
+MANAGER_PLAN_KEYS = (
+    "goal, constraints, steps, acceptance_criteria, expected_artifacts, suggested_tools, risk"
+)
+#: Ключи ReviewVerdict в порядке model_fields (1:1, проверено тестом).
+MANAGER_REVIEW_KEYS = "approved, summary, issues"
 
-MANAGER_REVIEW_TEMPLATE = """{system}
 
+MANAGER_REVIEW_TEMPLATE = """\
 Final review of a finished run. Answer ONLY with a JSON object with EXACTLY
 these top-level keys: approved (bool), summary (str), issues (list of str;
 must be non-empty when approved=false).
@@ -173,7 +180,9 @@ __all__ = [
     "MANAGER_SYSTEM_PROMPT",
     "WORKER_SYSTEM_PROMPT",
     "MANAGER_PLAN_SKELETON",
+    "MANAGER_PLAN_KEYS",
     "MANAGER_REVIEW_SKELETON",
+    "MANAGER_REVIEW_KEYS",
     "MANAGER_PLAN_TEMPLATE",
     "MANAGER_REPAIR_TEMPLATE",
     "MANAGER_REVIEW_TEMPLATE",

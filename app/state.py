@@ -74,6 +74,7 @@ __all__ = [
     "RunState",
     "STATE_SERDE_TYPES",
     "add_budget",
+    "check_relative_path",
     "initial_state",
     "latest_attempt",
     "start_revision",
@@ -119,7 +120,7 @@ TOOL_PREVIEW_LIMIT = 1000
 TRUNCATION_MARKER = "…[truncated]"
 
 
-def _check_relative_path(name: str, value: str) -> str:
+def check_relative_path(name: str, value: str) -> str:
     """Относительный путь: не абсолютный, без '..'-сегментов, без двоеточий,
     без управляющих символов.
 
@@ -279,7 +280,7 @@ class ManagerPlan(BaseModel):
         if len(v) > MAX_LIST_LEN:
             raise ValueError(f"expected_artifacts: more than {MAX_LIST_LEN} items")
         for i, p in enumerate(v):
-            _check_relative_path(f"expected_artifacts[{i}]", p)
+            check_relative_path(f"expected_artifacts[{i}]", p)
         return v
 
 
@@ -301,7 +302,7 @@ class Artifact(BaseModel):
     @field_validator("path")
     @classmethod
     def _path(cls, v: str) -> str:
-        return _check_relative_path("artifact.path", v)
+        return check_relative_path("artifact.path", v)
 
 
 class CheckResult(BaseModel):
