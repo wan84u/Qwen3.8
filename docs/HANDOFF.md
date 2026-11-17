@@ -1,12 +1,9 @@
 # HANDOFF: состояние проекта
 
-Обновлено: этап 3 ЗАКОММИЧЕН (bca6756); stage 2 fixes закоммичен (009effb).
+Обновлено: pre-stage-4 fixes ЗАКОММИЧЕН (9cc35c8). ЭТАП 4 в работе:
+4A (основа) -> 4B (узлы, граф, README).
 Коммиты: 9f72f34 (stage 0), ae118d5 (stage 1), 496be1d (stage 2),
-009effb (stage 2 fixes), bca6756 (stage 3). pre-stage-4 fixes (A–H) и
-доработка после pre-stage-4 — в рабочем дереве, коммита НЕТ («commit <HASH>»
-из задания отсутствует в git: git log --all = 5 коммитов, reflog заканчивается
-bca6756, stash пуст, в HEAD нет признаков A–H — проверено); хэш вписать после
-коммита пользователя. ЭТАП 4 НЕ НАЧИНАЕТСЯ до «дальше».
+009effb (stage 2 fixes), bca6756 (stage 3), 9cc35c8 (pre-stage-4 fixes).
 
 ## Цель
 Мультиагент на LangGraph: Менеджер (дорогая модель, без tools) планирует,
@@ -125,48 +122,50 @@ bind_tools только у него) исполняет. Human review опцио
     policy/__init__.py — то же).
   * Итог этапа 3: 297 passed, 1 skipped; ruff check/format/mypy strict
     чисто; покрытие policy/risk.py = 100% (19/19).
-- pre-stage-4 fixes (в рабочем дереве; коммита НЕТ — см. «Git-факты»):
-   * A: build_rework_messages: task=sanitize_data(plan.goal) (ранее raw goal);
-     тест: маркеры '<<<'/'>>>' в goal не добавляют сырых разделителей сверх
-     шаблона (тест падает на старом коде — проверено).
-   * B: app.state.check_relative_path — ПУБЛИЧНАЯ (бывшая приватная функция
-     переименована, добавлена в __all__, вызовы в Artifact._path и
-     ManagerPlan._artifacts обновлены, алиаса нет); импорт и docstring в
-     app/tools/fs.py, README, HANDOFF — обновлены; grep по репо = 0.
-   * C: parse_worker_reply: blocked только при stripped.startswith("BLOCKED:")
-     (без .upper()); причина = removeprefix(...).strip() or "не указана причина";
-     любой другой регистр = status=completed. Новая публичная
-     has_blocked_lookalike(text) (в __all__) — True для "blocked:"/"Blocked:";
-     warning ставит узел этапа 4.
-   * D: менеджер — system отдельным SystemMessage: {system} убран из
-     MANAGER_PLAN_TEMPLATE и MANAGER_REVIEW_TEMPLATE; create_plan и
-     final_review (json И tool) отправляют [SystemMessage(MANAGER_SYSTEM_PROMPT),
-     HumanMessage(шаблон)] — стабильный префикс для кэша. Repair-вызов НЕ
-     менять: остаётся одним HumanMessage по MANAGER_REPAIR_TEMPLATE без system
-     (осознанно, минимальная правка). _invoke и runnable.invoke принимают
-     str | list[BaseMessage].
-   * E: tests/fakes.py: F1 _structured_step бросает элемент-исключение (как
-     _generate); F2 assert_exhausted() (понятный текст при calls < len(scripted));
-     F3 модульная ai(content, *, tool_calls, input_tokens, output_tokens) ->
-     AIMessage (usage_metadata только при токенах), в __all__; F4 call_log
-     хранит копия list-входа. Новый tests/test_fakes.py (6 тестов).
-     test_manager: +"tool-режим: исключение на первом вызове" (F1, calls=1,
-     manager_calls=1); "исключение на repair" (test_tool_mode_failed_repair_*,
-     manager_calls=2) уже был.
-   * G: repair-промпт без жёстких ключей: в MANAGER_REPAIR_TEMPLATE —
-     плейсхолдер {keys}, новые константы MANAGER_PLAN_KEYS /
-     MANAGER_REVIEW_KEYS (порядок 1:1 с model_fields, тест); create_plan
-     передаёт план-ключи, final_review — ключи вердикта (иначе инструкция
-     противоречива: план-ключи + скелет ReviewVerdict). Тесты: repair-запрос
-     в call_log[1] (json и tool) несёт свои ключи.
-   * H: запасная причина BLOCKED — ровно "не указана причина" (именительный),
-     исправлено в worker.py, test_worker.py, HANDOFF.
-   * Тесты: test_worker (rework-task инъекция; BLOCKED регистры + lookalike),
-     test_manager (SystemMessage/HumanMessage формы, стабильный префикс, tool-
-     режим; call_log читается как список), test_prompts ({system} нет и у
-     менеджерских шаблонов), test_fakes (F1–F4).
-   * F: этот HANDOFF.
-- Этапы 4–8: не начаты.
+- pre-stage-4 fixes (ЗАКРЫТ, ЗАКОММИЧЕН 9cc35c8): A–H одним мини-коммитом:
+  A sanitize rework-task; B публичный check_relative_path; C строгий
+  'BLOCKED:' + has_blocked_lookalike; D SystemMessage у менеджера (repair
+  без system); E fakes F1–F4 + tests/test_fakes.py; F этот HANDOFF;
+  G {keys} в MANAGER_REPAIR_TEMPLATE + MANAGER_PLAN_KEYS / MANAGER_
+  REVIEW_KEYS; H запасная причина BLOCKED — ровно «не указана причина».
+  Плюс доработка: sanitize_data до неподвижной точки + tests/test_text.py;
+  usage_unavailable = or (json и tool-ветки); 442 passed, 1 skipped.
+- Этап 4 (сборка графа): 4A (основа: protocol, static_check, routes,
+  defaults) — ПРИНЯТ с правками (4A-fix): тест TRANSITIONS больше не
+  тавтологичен (независимая EXPECTED_TRANSITIONS + тесты достижимости),
+  static_check без дублей и без хвоста источника в SyntaxError, frozen-тест
+  на FrozenInstanceError. Покрытие app.graph.routes = 100% (63 stmts,
+  0 missing). 4B (узлы, сборка графа, README) — НЕ НАЧАТ (ждёт «дальше»).
+- Этапы 5–8: не начаты.
+
+## Решения этапа 4 (приняты пользователем)
+- Этап 4 делится на 4A (основа: sandbox.protocol, static_check, routes,
+  defaults) и 4B (узлы, сборка графа, README).
+- ОДНА пауза человека: после плана, до Рабочего (human_review_node).
+  Одобрение разрешает tools с review_required; feedback человека = rework
+  (тратит одну ревизию). human_review_node — pass-through; без явного
+  решения route_after_human даёт reject (fail closed).
+- rework_node выполняет start_revision и сброс messages ОДНИМ update.
+- MAX_REVISIONS=3 = 1 основная попытка + 3 доработки (до 4 прогонов
+  Рабочего); после исчерпания — finalize со status=needs_manual_review,
+  final_review НЕ вызывается.
+- SandboxUnavailableError -> needs_manual_review без доработок.
+- final_review вызывается ВНУТРИ finalize_node; при FINAL_MANAGER_REVIEW=
+  false — пропуск (manager_calls за прогон = 1).
+- RunInSandboxTool не регистрируется до этапа 6; tools_node ловит ЛЮБОЕ
+  исключение инструмента и возвращает ToolMessage.
+- tool_iterations увеличивает tools_node; при принудительном переходе по
+  tool_cap static_check добавляет запись в warnings (route-функции чистые,
+  warnings не пишут).
+- recursion_limit: дефолт langgraph 10007 слишком велик (ошибка
+  маршрутизации = тысячи вызовов LLM) -> в 4B ЯВНЫЙ recursion_limit
+  с запасом над худшим случаем + тест на worst-case без
+  GraphRecursionError.
+- interrupt_before без checkpointer МОЛЧА игнорируется -> build_graph при
+  human_review_enabled=True без checkpointer ОБЯЗАН падать при сборке;
+  плюс тест: без паузы путь на review заканчивается в reject_node,
+  а не в worker_node.
+- README: статус, чекбоксы и таблица переходов обновляются в коммите 4B.
 
 ### Открытые вопросы этапа 2 (проверено импортом, langchain-openai 1.7.4 /
 langchain-core 1.7.6, pydantic 2.14)
@@ -210,29 +209,39 @@ langchain-core 1.7.6, pydantic 2.14)
      только по имени (tool_call['name'] == tool_name схемы). Поведение не
      менялось (согласование).
 
-## Git-факты (проверено: git ls-files, git show --stat)
+## Git-факты (проверено: git log, git status)
 Коммиты: 9f72f34 ("stage 0", содержит .env.example/app+tests __init__),
 ae118d5 ("stage 1", правки блока 1 и S1–S7, 137 passed), 496be1d ("stage 2",
 агенты + тесты, 198 passed до P-правок), 009effb ("stage 2 fixes", правки
-P1–P9), bca6756 ("stage 3", инструменты и политика; bca6756 — amend от
-6ef959b: diff 6ef959b..bca6756 = только удаление scratch-файлов _r1.txt/
-_r2.txt и строка в .gitignore, т.е. по содержанию — ТОЛЬКО stage 3). Коммита
-pre-stage-4 fixes в репозитории НЕТ: git log --all = 5 коммитов, reflog
-заканчивается bca6756, stash пуст; в bca6756 нет признаков A–H.
+P1–P9), bca6756 ("stage 3", инструменты и политика), 9cc35c8
+("pre-stage-4 fixes", A–H + доработка одним мини-коммитом). Рабочее дерево
+чистое на старте этапа 4 (9cc35c8).
 
-Сейчас в рабочем дереве (готово к коммиту пользователя, хэша нет — все
-правки одним мини-коммитом, <HASH>): (1) pre-stage-4 fixes A–H:
-app/agents/worker.py (A, C), app/state.py (B), app/tools/fs.py (B),
-app/agents/prompts.py (D, G), app/agents/manager.py (D, G), tests/fakes.py
-(E), новый tests/test_fakes.py, обновлены tests/test_worker.py,
-test_manager.py, test_prompts.py, README.md (B); (2) доработка после
-pre-stage-4: app/agents/_text.py (sanitize_data — до неподвижной точки),
-app/agents/manager.py (usage_unavailable: unavail or unavail2 в json- и
-tool-ветках), tests/test_manager.py (3 кейса usage json+tool: True/True/
-False; в 4 тестах repair-{keys} — assert MANAGER_*_KEYS), новый
-tests/test_text.py (n скобок n=1..9 ±TASK/x, <<<<<TASK/HUMAN_FEEDBACK>>>>>,
-идемпотентность, одиночные маркеры); (3) этот HANDOFF (F). Коммит/пуш делает
-пользователь.
+## Проверено по langgraph 1.2.20 (импорт/inspect, без кода)
+a) StateGraph(RunState) собирается: get_type_hints не падает (Annotated-
+   редьюсеры + future annotations), compile() и invoke пустого графа из двух
+   узлов проходят.
+b) RemoveMessage и REMOVE_ALL_MESSAGES (значение '__remove_all__') — в
+   langgraph.graph.message (alias — langchain_core.messages.RemoveMessage);
+   add_messages(base, [RemoveMessage(id=REMOVE_ALL_MESSAGES)]) -> [] —
+   список очищается (мини-прогон).
+c) compile(checkpointer=..., interrupt_before=...); interrupt_before БЕЗ
+   checkpointer: compile и invoke проходят, пауза МОЛЧА игнорируется;
+   get_state при этом роняет ValueError: No checkpointer set (т.е. пауза
+   требует checkpointer, но ошибки compile/invoke не будет).
+d) langgraph.checkpoint.memory.InMemorySaver (MemorySaver — тот же класс);
+   get_state(config, *, subgraphs=False) -> StateSnapshot;
+   update_state(config, values, as_node=None, task_id=None) -> RunnableConfig;
+   после паузы snapshot.next = ('tools',) (кортеж узлов, перед которыми
+   пауза); resume через invoke(None, config) — проверено.
+e) get_graph().nodes = ['__end__', '__start__', <узлы>] — START='__start__',
+   END='__end__' (константы langgraph.graph.START/END) — строки сверены с
+   TRANSITIONS.
+f) recursion_limit: дефолт 10007 (langgraph._internal._config.
+   DEFAULT_RECURSION_LIMIT, env LANGGRAPH_DEFAULT_RECURSION_LIMIT); ключ
+   config — "recursion_limit"; при превышении GraphRecursionError
+   (langgraph.errors); эмпирика: цикл из одного узла при лимите N падает
+   после N вызовов узла (N=7 -> 7 вызовов).
 
 ## Открытые вопросы этапа 3
 1. Расхождение ТЗ: решение 3.3' (risk_class=local_write, requires_network=
@@ -281,8 +290,8 @@ tests/test_text.py (n скобок n=1..9 ±TASK/x, <<<<<TASK/HUMAN_FEEDBACK>>>>
   (сентинел `_Unset`, без `object`) — сделано.
 
 ## Правила работы
-- Работа по этапам: после каждого этапа стоп и отчёт; этап 4 не начинать без
-  «дальше».
+- Работа по этапам: после каждого этапа стоп и отчёт; ЭТАП 4 в работе:
+  4A (основа) -> 4B (узлы, граф, README).
 - Тесты без сети и ключей; реальный API не вызывать.
 - Новые зависимости только с согласования; сигнатуры библиотек проверять
   импортом, не по памяти.

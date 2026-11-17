@@ -106,3 +106,64 @@ def test_policy_init_only_exports_decision() -> None:
     banned = ("app.agents", "app.tools", "app.graph")
     leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
     assert not leaked, f"policy/__init__.py импортирует запрещённое: {leaked}"
+
+
+# ---------------------------------------------------------------------------
+# ЭТАП 4A: чистое разделение graph / state / policy / agents / tools / sandbox
+# ---------------------------------------------------------------------------
+
+APP_DIR = Path(__file__).parents[1] / "app"
+GRAPH_DIR = APP_DIR / "graph"
+SANDBOX_DIR = APP_DIR / "sandbox"
+
+
+@pytest.mark.parametrize(
+    ("directory", "filename", "banned"),
+    [
+        # state/policy/agents/tools не смотрят на graph (единое направление).
+        (APP_DIR, "state.py", ("app.graph",)),
+        (POLICY_DIR, "risk.py", ("app.graph",)),
+        (APP_DIR / "agents", "manager.py", ("app.graph",)),
+        (APP_DIR / "agents", "worker.py", ("app.graph",)),
+        (TOOLS_DIR, "registry.py", ("app.graph",)),
+        (TOOLS_DIR, "defaults.py", ("app.graph", "app.agents", "app.sandbox")),
+    ],
+)
+def test_stage4a_lower_layers_do_not_import_graph(
+    directory: Path, filename: str, banned: tuple[str, ...]
+) -> None:
+    """Нижние слои не тянут app.graph (граф собирается над ними, 4B)."""
+    names = _imported_names(directory / filename)
+    leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
+    assert not leaked, f"{directory.name}/{filename} импортирует запрещённое: {leaked}"
+
+
+@pytest.mark.parametrize(
+    ("filename", "banned"),
+    [
+        # routes: только langchain_core.messages + app.state + stdlib.
+        ("routes.py", ("app.agents", "app.tools", "app.sandbox", "app.policy", "config")),
+        # static_check: stdlib + app.state (check_relative_path/Artifact).
+        ("static_check.py", ("app.agents", "app.tools", "app.sandbox", "app.policy", "config")),
+    ],
+)
+def test_graph_pure_modules_imports(filename: str, banned: tuple[str, ...]) -> None:
+    """app.graph.routes / app.graph.static_check — чистые модули (4A)."""
+    names = _imported_names(GRAPH_DIR / filename)
+    leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
+    assert not leaked, f"graph/{filename} импортирует запрещённое: {leaked}"
+
+
+def test_sandbox_protocol_imports_only_stdlib_and_state() -> None:
+    """app.sandbox.protocol — только stdlib и app.state (без Docker-клиента)."""
+    names = _imported_names(SANDBOX_DIR / "protocol.py")
+    banned = (
+        "app.agents",
+        "app.tools",
+        "app.graph",
+        "app.policy",
+        "config",
+        "docker",
+    )
+    leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
+    assert not leaked, f"sandbox/protocol.py импортирует запрещённое: {leaked}"

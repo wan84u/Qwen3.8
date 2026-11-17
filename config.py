@@ -117,7 +117,8 @@ class Settings(BaseModel):
     REQUEST_TIMEOUT_SECONDS: float = Field(default=120.0, gt=0.0)
     # Режим структурированного вывода менеджера (см. StructuredOutputMode).
     STRUCTURED_OUTPUT_MODE: StructuredOutputMode = "json"
-    # Финальный final_review менеджером при status=done (этап 5).
+    # Финальный final_review менеджером при status=done; вызывается из
+    # finalize_node (этап 4); при false — пропуск, manager_calls за прогон = 1.
     FINAL_MANAGER_REVIEW: bool = True
 
     # --- Политика и бюджеты ---
