@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import pytest
+from langchain_core.messages import HumanMessage
 
 from app.graph.routes import (
     TRANSITIONS,
@@ -72,8 +73,6 @@ def test_tool_cap_no_messages() -> None:
 
 
 def test_tool_cap_last_not_ai() -> None:
-    from langchain_core.messages import HumanMessage
-
     assert tool_cap_reached(_state(messages=[HumanMessage(content="x")]), 8) is False
 
 

@@ -151,13 +151,17 @@ def check_scripts(
 
     # (1) expected-артефакты обязаны существовать как файлы.
     for path in expected_artifacts:
-        error = _validate_path(work_dir, work_root, path)
-        if error is not None:
-            errors.append(error)
-            reported.add(path)
-            continue
-        if not (work_dir / path).resolve().is_file():
-            errors.append(f"{path}: expected artifact is missing")
+        try:
+            error = _validate_path(work_dir, work_root, path)
+            if error is not None:
+                errors.append(error)
+                reported.add(path)
+                continue
+            if not (work_dir / path).resolve().is_file():
+                errors.append(f"{path}: expected artifact is missing")
+                reported.add(path)
+        except Exception as exc:  # noqa: BLE001 - resolve() на экзотическом пути (OSError)
+            errors.append(f"{path}: check error: {type(exc).__name__}: {exc}")
             reported.add(path)
 
     # (2) .py из объединения без дублей (порядок: paths, затем expected);

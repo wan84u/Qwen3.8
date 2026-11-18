@@ -22,12 +22,15 @@
 (F4: мутация вызовшего списка не меняет лог). ``assert_exhausted`` (F2)
 падает с понятным текстом, если сценарий не довыбран. Модульная функция
 ``ai`` (F3) — быстрый ``AIMessage`` для сценариев (usage_metadata ставится
-только при заданных токенах).
+только при заданных токенах). ``FakeSandboxRunner`` (этап 4B-1) — раннер
+песочницы без Docker: возвращает предзаписанный результат или бросает
+заданное исключение и запоминает вызовы.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import Any
 
 from langchain_core.callbacks import CallbackManagerForLLMRun
@@ -148,4 +151,31 @@ def ai(
     return AIMessage(content=content, **kwargs)
 
 
-__all__ = ["ScriptedChatModel", "ai"]
+class FakeSandboxRunner:
+    """Раннер песочницы без Docker (структурно соответствует SandboxRunner).
+
+    ``result`` — что вернуть; ``error`` — что бросить (проверяется раньше
+    результата); ``calls`` — журнал аргументов run(...) для проверки
+    entrypoint/timeout/work_dir.
+    """
+
+    def __init__(
+        self,
+        *,
+        result: Any = None,
+        error: BaseException | None = None,
+    ) -> None:
+        self.result = result
+        self.error = error
+        self.calls: list[dict[str, Any]] = []
+
+    def run(self, *, work_dir: Path, entrypoint: str, timeout_seconds: int) -> Any:
+        self.calls.append(
+            {"work_dir": work_dir, "entrypoint": entrypoint, "timeout_seconds": timeout_seconds}
+        )
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+__all__ = ["FakeSandboxRunner", "ScriptedChatModel", "ai"]

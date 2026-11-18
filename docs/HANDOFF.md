@@ -131,11 +131,16 @@ bind_tools только у него) исполняет. Human review опцио
   Плюс доработка: sanitize_data до неподвижной точки + tests/test_text.py;
   usage_unavailable = or (json и tool-ветки); 442 passed, 1 skipped.
 - Этап 4 (сборка графа): 4A (основа: protocol, static_check, routes,
-  defaults) — ПРИНЯТ с правками (4A-fix): тест TRANSITIONS больше не
-  тавтологичен (независимая EXPECTED_TRANSITIONS + тесты достижимости),
-  static_check без дублей и без хвоста источника в SyntaxError, frozen-тест
-  на FrozenInstanceError. Покрытие app.graph.routes = 100% (63 stmts,
-  0 missing). 4B (узлы, сборка графа, README) — НЕ НАЧАТ (ждёт «дальше»).
+  defaults) закоммичен 5b593a2 "stage 4A" (приёмка 4A с правками:
+  тест TRANSITIONS больше не тавтологичен (независимая EXPECTED_TRANSITIONS
+  + тесты достижимости), static_check без дублей и без хвоста источника в
+  SyntaxError, frozen-тест на FrozenInstanceError). Покрытие
+  app.graph.routes = 100% (63 stmts, 0 missing).
+  4B-1 (app/graph/nodes.py + tests/test_nodes.py) — СДЕЛАНО, ждёт приёмки
+  пользователя (не закоммичено). Итог после 4B-1-FIX2: 684 passed, 1 skipped
+  (live по умолчанию); покрытие app.graph.nodes = 100% (static_check/
+  sandbox пишут CheckResult, review больше не слепой). 4B-2 (build_graph,
+  сборка StateGraph, сквозные тесты, README) — НЕ НАЧАТ (ждёт «дальше»).
 - Этапы 5–8: не начаты.
 
 ## Решения этапа 4 (приняты пользователем)
@@ -166,6 +171,20 @@ bind_tools только у него) исполняет. Human review опцио
   плюс тест: без паузы путь на review заканчивается в reject_node,
   а не в worker_node.
 - README: статус, чекбоксы и таблица переходов обновляются в коммите 4B.
+- 4B-1 (зафиксировано приёмке):
+  (а) manager_plan_node кладёт ``critical_action_type`` из плана
+      (``plan.risk.action_type``), tools_node берёт его оттуда (fallback —
+      ``plan.risk.action_type`` для состояний без узла планирования);
+  (б) ``Artifact.sha256=None``: WriteFileTool хэш не отдаёт, поле в state.py
+      опционально — фальшивое значение не подставляем;
+  (в) ``review_approved`` не сбрасывается между ревизиями: одобрение человека
+      действует на весь прогон (rework его не трогает);
+  (г) при policy deny status остаётся кратко ``executing`` до reject_node,
+      который ставит ``rejected`` (в RunStatus нет статуса «denied»);
+  (д) static_check_node и sandbox_node пишут CheckResult в ``test_results``
+      (operator.add) с ``attempt = revision_count + 1``; в sandbox — во всех
+      ветках, где раннер отработал или отказал; ветки без запуска (нет .py,
+      невалидный путь) CheckResult НЕ пишут.
 
 ### Открытые вопросы этапа 2 (проверено импортом, langchain-openai 1.7.4 /
 langchain-core 1.7.6, pydantic 2.14)

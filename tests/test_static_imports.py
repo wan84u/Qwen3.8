@@ -1,10 +1,26 @@
-"""Статические тесты импортов (ЭТАП 2: агенты; ЭТАП 3: tools/policy).
+"""Статические тесты импортов (ЭТАПЫ 2, 3, 4A и 4B: узлы и граф).
 
-Агенты тонкие: manager.py и worker.py не импортируют друг друга и не тянут
-app.tools / app.policy / app.graph (инструменты приходят снаружи, реестр —
-этап 3). Инструменты и policy автономны: не тянут app.agents / app.graph
-(policy также не тянет app.tools). Проверяем по AST исходников, а не по
-поведению в рантайме.
+Этап 2 (агенты): ``manager.py`` и ``worker.py`` тонкие — не импортируют друг
+друга и не тянут ``app.tools`` / ``app.policy`` / ``app.graph`` (инструменты
+приходят снаружи как ``Sequence[BaseTool]``). Оба берут текстовые утилиты из
+общего ``app.agents._text``.
+
+Этап 3 (инструменты и policy): ``fs.py`` / ``shell.py`` / ``registry.py``
+не тянут ``app.agents`` / ``app.graph``; ``policy/risk.py`` — также
+``app.tools`` (policy — чистая функция от action_type/risk_class).
+
+Этап 4A (основа графа): нижние слои (``state.py``, ``policy/risk.py``,
+агенты, ``tools/*``) НЕ смотрят на ``app.graph``, а чистые модули графа
+(``routes.py``, ``static_check.py``) и ``sandbox/protocol.py`` не тянут
+агентов, инструменты, policy, ``config``, Docker.
+
+Этап 4B-1 (узлы): ``app/graph/nodes.py`` — верхний слой сборки: ему
+разрешены ``app.agents`` / ``app.tools`` / ``app.policy`` /
+``app.sandbox.protocol`` / ``app.state`` / ``app.graph.*`` /
+``langchain_core``, но НЕ ``config`` и НЕ ``app.storage`` (настройки
+передаются аргументами фабрик ``make_*(...)``).
+
+Всё проверяется по AST исходников, а не по поведению в рантайме.
 """
 
 from __future__ import annotations
@@ -167,3 +183,59 @@ def test_sandbox_protocol_imports_only_stdlib_and_state() -> None:
     )
     leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
     assert not leaked, f"sandbox/protocol.py импортирует запрещённое: {leaked}"
+
+
+@pytest.mark.parametrize(
+    ("filename", "banned"),
+    [
+        # 4B-1: узлы — верхний слой, но не тянут config (настройки — аргументы
+        # фабрик) и не тянут storage (SQLite — этап 7).
+        ("nodes.py", ("config", "app.storage")),
+    ],
+)
+def test_graph_nodes_do_not_import_config_or_storage(
+    filename: str, banned: tuple[str, ...]
+) -> None:
+    """app/graph/nodes.py: зависимости передаются аргументами make_*(...)."""
+    names = _imported_names(GRAPH_DIR / filename)
+    leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
+    assert not leaked, f"graph/{filename} импортирует запрещённое: {leaked}"
+
+
+def _imported_modules(path: Path) -> set[str]:
+    """Только полные пути МОДУЛЕЙ из import/FromImport (без имён объектов)."""
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found.add(alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module is not None:
+            # `from . import x` даёт module=None; имя модуля не требуется.
+            found.add(node.module)
+    return found
+
+
+def test_graph_nodes_allowed_imports_only() -> None:
+    """nodes.py импортирует только разрешённые слои (см. ТЗ 4B-1)."""
+    allowed_prefixes = (
+        "__future__",
+        "json",
+        "collections",
+        "pathlib",
+        "typing",
+        "langchain_core",
+        "langgraph",
+        "app.agents",
+        "app.tools",
+        "app.policy",
+        "app.sandbox.protocol",
+        "app.state",
+        "app.graph.routes",
+        "app.graph.static_check",
+    )
+    names = _imported_modules(GRAPH_DIR / "nodes.py")
+    leaked = sorted(
+        n for n in names if not any(n == p or n.startswith(p + ".") for p in allowed_prefixes)
+    )
+    assert not leaked, f"graph/nodes.py импортирует неразрешённое: {leaked}"

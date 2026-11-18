@@ -175,6 +175,23 @@ def test_outside_work_dir_via_resolve(tmp_path: Path, monkeypatch: pytest.Monkey
     assert errors == ["../evil.py: outside work_dir"]
 
 
+def test_expected_artifact_resolve_oserror_does_not_escape(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """0.2: шаг (1) обёрнут в try — OSError из resolve() -> 'check error',
+    наружу исключение НЕ уходит."""
+    original_resolve = Path.resolve
+
+    def boom(self: Path, **kwargs: object) -> Path:
+        if self.name == "weird.txt":
+            raise OSError("boom-resolve")
+        return original_resolve(self, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "resolve", boom)
+    errors = check_scripts(tmp_path, [], ["weird.txt"])
+    assert errors == ["weird.txt: check error: OSError: boom-resolve"]
+
+
 def test_file_not_found(tmp_path: Path) -> None:
     """Файл был в paths, но отсутствует на диске."""
     assert check_scripts(tmp_path, ["gone.py"], []) == ["gone.py: file not found"]
