@@ -239,3 +239,17 @@ def test_graph_nodes_allowed_imports_only() -> None:
         n for n in names if not any(n == p or n.startswith(p + ".") for p in allowed_prefixes)
     )
     assert not leaked, f"graph/nodes.py импортирует неразрешённое: {leaked}"
+
+
+@pytest.mark.parametrize(
+    ("filename", "banned"),
+    [
+        # 4B-2: сборка графа не читает config и не знает про SQLite.
+        ("builder.py", ("config", "app.storage")),
+    ],
+)
+def test_graph_builder_imports_are_clean(filename: str, banned: tuple[str, ...]) -> None:
+    """build_graph принимает настройки аргументами, а не из config."""
+    names = _imported_names(GRAPH_DIR / filename)
+    leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
+    assert not leaked, f"graph/{filename} импортирует запрещённое: {leaked}"

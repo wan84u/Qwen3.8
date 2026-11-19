@@ -7,20 +7,22 @@
 прогон останавливается на одобрение человека. Главный принцип — экономия
 токенов: дорогая модель не делает рутину.
 
-> **Статус: ЭТАП 0** — каркас репозитория и конфигурация. Узлы графа,
-> агенты, инструменты, песочница и хранилище появятся в следующих этапах.
+> **Статус: ЭТАП 4 готов** — граф собран и проверен сквозными тестами.
+> Готовы этапы 0–4 (каркас и конфигурация, состояние, агенты, инструменты и
+> политика, граф). Впереди этапы 5–8: чекпоинтер-фабрика с сериализацией,
+> реальная песочница (этап 6, Docker), хранение прогонов (этап 7, SQLite) и CLI.
 
 ## Этапы
 
 - [x] Этап 0 — каркас репозитория, `config.py`, `.env.example`, `pyproject.toml`
-- [ ] Этап 1 — схема состояния (`app/state.py`) и контракты
-- [ ] Этап 2 — агенты и разделение моделей (`app/agents/`)
-- [ ] Этап 3 — инструменты и политика доступа (`app/tools/`, `app/policy/`)
-- [ ] Этап 4 — сборка графа (`app/graph/`)
+- [x] Этап 1 — схема состояния (`app/state.py`) и контракты
+- [x] Этап 2 — агенты и разделение моделей (`app/agents/`)
+- [x] Этап 3 — инструменты и политика доступа (`app/tools/`, `app/policy/`)
+- [x] Этап 4 — сборка графа (`app/graph/`)
 - [ ] Этап 5 — checkpointer, пауза и resume (`app/runner.py`)
 - [ ] Этап 6 — песочница (`app/sandbox/runner.py`)
 - [ ] Этап 7 — хранение прогонов и CLI (`app/storage/`, `python -m app`)
-- [ ] Этап 8 — тесты и README
+- [ ] Этап 8 — финальные интеграционные тесты и документация
 
 ## Решения
 
@@ -42,10 +44,104 @@
 python -c "import config; print(config.get_settings())"
 ```
 
-## Схема графа (mermaid)
+## Граф
 
-_Появится в этапе 4 (сборка графа) + таблица правил политики — в этапе 3,
-1:1 с тестами._
+Собирается `app/graph/builder.py::build_graph(...)`: 9 узлов, имена — из
+`app/graph/routes.py`. Условные рёбра заданы с явным `path_map`, поэтому
+`get_graph()` показывает ВСЕ цели, а не только фактически пройденные.
+
+### Граф переходов
+
+Источник таблицы — `routes.TRANSITIONS` (сверяется тестом
+`tests/test_readme.py`). `__start__`/`__end__` — служебные узлы langgraph.
+
+| Источник | Цели |
+|---|---|
+| `__start__` | `manager_plan_node` |
+| `manager_plan_node` | `finalize_node`, `human_review_node`, `reject_node`, `worker_node` |
+| `human_review_node` | `reject_node`, `rework_node`, `worker_node` |
+| `worker_node` | `finalize_node`, `static_check_node`, `tools_node` |
+| `tools_node` | `worker_node` |
+| `rework_node` | `worker_node` |
+| `static_check_node` | `finalize_node`, `rework_node`, `sandbox_node` |
+| `sandbox_node` | `finalize_node`, `rework_node` |
+| `reject_node` | `__end__` |
+| `finalize_node` | `__end__` |
+
+### Узлы
+
+| Узел | Что делает | status после |
+|---|---|---|
+| `manager_plan_node` | план менеджера + `policy.decide` по плану | `executing` / `awaiting_review` / `needs_manual_review` |
+| `human_review_node` | pass-through; пауза — `interrupt_before` | без изменений |
+| `worker_node` | execute / rework / продолжение tool-цикла | `executing` / `needs_manual_review` |
+| `tools_node` | tool_calls по одному, policy ДО исполнения | без изменений |
+| `static_check_node` | `check_scripts` + `CheckResult(kind=static)` | без изменений |
+| `sandbox_node` | прогон в песочнице + `CheckResult(kind=sandbox)` | `needs_manual_review` при отказе раннера |
+| `rework_node` | `start_revision` + сброс `messages` одним обновлением | `reworking` |
+| `finalize_node` | финальный `final_review` (или пропуск) | `done` / `needs_manual_review` |
+| `reject_node` | отказ без LLM | `rejected` |
+
+### Схема (mermaid)
+
+Сгенерировано `compiled.get_graph().draw_mermaid()` — тест
+`test_readme.py` сверяет блок с фактическим графом.
+
+```mermaid
+---
+config:
+  flowchart:
+    curve: linear
+---
+graph TD;
+	__start__([<p>__start__</p>]):::first
+	manager_plan_node(manager_plan_node)
+	human_review_node(human_review_node<hr/><small><em>__interrupt = before</em></small>)
+	worker_node(worker_node)
+	tools_node(tools_node)
+	static_check_node(static_check_node)
+	sandbox_node(sandbox_node)
+	rework_node(rework_node)
+	finalize_node(finalize_node)
+	reject_node(reject_node)
+	__end__([<p>__end__</p>]):::last
+	__start__ --> manager_plan_node;
+	human_review_node -.-> reject_node;
+	human_review_node -.-> rework_node;
+	human_review_node -.-> worker_node;
+	manager_plan_node -.-> finalize_node;
+	manager_plan_node -.-> human_review_node;
+	manager_plan_node -.-> reject_node;
+	manager_plan_node -.-> worker_node;
+	rework_node --> worker_node;
+	sandbox_node -.-> finalize_node;
+	sandbox_node -.-> rework_node;
+	static_check_node -.-> finalize_node;
+	static_check_node -.-> rework_node;
+	static_check_node -.-> sandbox_node;
+	tools_node --> worker_node;
+	worker_node -.-> finalize_node;
+	worker_node -.-> static_check_node;
+	worker_node -.-> tools_node;
+	finalize_node --> __end__;
+	reject_node --> __end__;
+	classDef default fill:#f2f0ff,line-height:1.2
+	classDef first fill-opacity:0
+	classDef last fill:#bfb6fc
+```
+
+Сплошная стрелка — безусловное ребро, пунктир — условное (`route_*`).
+
+### Лимиты и пауза
+
+- `recursion_limit` задаётся ЯВНО: `builder.recursion_limit_for(max_revisions,
+  max_tool_iterations)` = `2 * (1 + max_revisions) * (2 * max_tool_iterations + 6)`
+  (для 3 и 8 → **176**); дефолт langgraph 10007 при ошибке маршрутизации
+  означал бы тысячи вызовов LLM. Готовый конфиг — `builder.run_config(...)`.
+- Пауза (`interrupt_before`) ставится ТОЛЬКО при `human_review_enabled=True`
+  и требует checkpointer: без него `build_graph` бросает `ValueError`
+  (langgraph игнорирует `interrupt_before` без checkpointer молча).
+- Решения политики — таблица ниже (этап 3).
 
 ### Политика доступа (этап 3) — таблица решений
 
@@ -72,7 +168,31 @@ _Появится в этапе 4 (сборка графа) + таблица п�
 
 ## Запуск
 
-_Появится в этапе 7: `python -m app run|list|show|resume`._
+_Появится в этапе 7: `python -m app run|list|show|resume` (SQLite-хранилище).
+Сейчас граф собирается программно:_
+
+```python
+from app.graph.builder import build_graph, run_config
+
+compiled = build_graph(
+    manager=...,
+    worker=...,
+    registry=...,
+    runner=...,
+    work_dir=...,
+    human_review_enabled=False,
+    final_manager_review=True,
+    max_revisions=3,
+    max_tool_iterations=8,
+    sandbox_timeout_seconds=30,
+)
+state = compiled.invoke(
+    initial_state("задача", human_review_enabled=False), run_config(3, 8, "run-1")
+)
+```
+
+Реальный Docker-раннер песочницы появится в этапе 6; сейчас контракт —
+`app/sandbox/protocol.py` (`SandboxRunner`).
 
 ## Как добавить новый инструмент
 
@@ -95,7 +215,10 @@ _Появится в этапе 7: `python -m app run|list|show|resume`._
 
 ## Как переключить модели
 
-_Появится в этапе 2: env `MANAGER_MODEL` / `WORKER_MODEL`._
+Модели задаются переменными окружения `MANAGER_MODEL` / `WORKER_MODEL`
+(см. `.env.example`): менеджер — дорогая модель без инструментов, Рабочий —
+дешёвая модель с `bind_tools`. Смена модели — только через env, кода менять
+не нужно.
 
 ## Разработка
 

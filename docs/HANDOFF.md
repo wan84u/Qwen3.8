@@ -3,7 +3,8 @@
 Обновлено: pre-stage-4 fixes ЗАКОММИЧЕН (9cc35c8). ЭТАП 4 в работе:
 4A (основа) -> 4B (узлы, граф, README).
 Коммиты: 9f72f34 (stage 0), ae118d5 (stage 1), 496be1d (stage 2),
-009effb (stage 2 fixes), bca6756 (stage 3), 9cc35c8 (pre-stage-4 fixes).
+009effb (stage 2 fixes), bca6756 (stage 3), 9cc35c8 (pre-stage-4 fixes),
+5b593a2 (stage 4A), e5f4ec3 (stage 4B-1).
 
 ## Цель
 Мультиагент на LangGraph: Менеджер (дорогая модель, без tools) планирует,
@@ -136,11 +137,17 @@ bind_tools только у него) исполняет. Human review опцио
   + тесты достижимости), static_check без дублей и без хвоста источника в
   SyntaxError, frozen-тест на FrozenInstanceError). Покрытие
   app.graph.routes = 100% (63 stmts, 0 missing).
-  4B-1 (app/graph/nodes.py + tests/test_nodes.py) — СДЕЛАНО, ждёт приёмки
-  пользователя (не закоммичено). Итог после 4B-1-FIX2: 684 passed, 1 skipped
-  (live по умолчанию); покрытие app.graph.nodes = 100% (static_check/
-  sandbox пишут CheckResult, review больше не слепой). 4B-2 (build_graph,
-  сборка StateGraph, сквозные тесты, README) — НЕ НАЧАТ (ждёт «дальше»).
+  4B-1 (app/graph/nodes.py + tests/test_nodes.py) — закоммичен e5f4ec3
+  "stage 4B-1" (4B-1-FIX2: 684 passed, 1 skipped, покрытие nodes.py 100%).
+  4B-2 (app/graph/builder.py + tests/test_graph.py + tests/test_readme.py +
+  README) — СДЕЛАНО, ждёт приёмки пользователя (не закоммичено).
+  Итог после 4B-2-FIX: 718 passed, 1 skipped. 9 узлов, path_map на всех
+  условных рёбрах, recursion_limit_for(3, 8) = 176.
+  Факт худшего прогона (stream_mode="updates", Counter по узлам):
+  {'finalize_node': 1, 'manager_plan_node': 1, 'rework_node': 3,
+  'static_check_node': 4, 'tools_node': 32, 'worker_node': 36} = 77
+  супершагов (запас к лимиту ~2.3x); разбивка: plan 1 + worker 4*9 +
+  tools 4*8 + static 4 + rework 3 + finalize 1.
 - Этапы 5–8: не начаты.
 
 ## Решения этапа 4 (приняты пользователем)
@@ -171,6 +178,16 @@ bind_tools только у него) исполняет. Human review опцио
   плюс тест: без паузы путь на review заканчивается в reject_node,
   а не в worker_node.
 - README: статус, чекбоксы и таблица переходов обновляются в коммите 4B.
+- 4B-2 (сборка графа):
+  (1) ``build_graph`` НЕ читает config и не импортирует app.storage —
+      все настройки и зависимости приходят аргументами;
+  (2) ``recursion_limit`` задаётся ЯВНО по формуле
+      ``2 * (1 + max_revisions) * (2 * max_tool_iterations + 6)``
+      (для 3 и 8 -> 176); ``run_config`` возвращает готовый dict;
+  (3) пауза (``interrupt_before``) ставится только при
+      ``human_review_enabled=True`` И при наличии checkpointer; без
+      checkpointer ``build_graph`` бросает ValueError (молчаливое
+      игнорирование interrupt_before = фиктивная пауза).
 - 4B-1 (зафиксировано приёмке):
   (а) manager_plan_node кладёт ``critical_action_type`` из плана
       (``plan.risk.action_type``), tools_node берёт его оттуда (fallback —
@@ -261,6 +278,21 @@ f) recursion_limit: дефолт 10007 (langgraph._internal._config.
    config — "recursion_limit"; при превышении GraphRecursionError
    (langgraph.errors); эмпирика: цикл из одного узла при лимите N падает
    после N вызовов узла (N=7 -> 7 вызовов).
+   ЗАКРЫТО (4B-2, проверено мини-прогоном a->b->c): один супершаг = ровно
+   один вызов узла в линейной цепочке; при recursion_limit=N поднимается
+   GraphRecursionError после N вызовов (N=3 -> 3 вызова и ошибка, N=4 ->
+   3 вызова и успех). Рёбра условных узлов видны в get_graph() ТОЛЬКО с
+   явным path_map — без него цели появляются после прогона.
+g) Эмпирика худшего прогона (4B-2, реальный граф; пересчитано в 4B-2-FIX
+   сырым Counter'ом по stream_mode="updates"): max_revisions=3,
+   max_tool_iterations=8, Рабочий всегда зовёт инструмент, static всегда
+   падает -> {'finalize_node': 1, 'manager_plan_node': 1, 'rework_node': 3,
+   'static_check_node': 4, 'tools_node': 32, 'worker_node': 36} = 77
+   супершагов при лимите 176 (запас ~2.3x). Формула разбивки:
+   plan 1 + worker (1+max_revisions)*(max_tool_iterations+1)=4*9=36 +
+   tools 4*8=32 + static 4 + rework 3 + finalize 1 = 77.
+   update_state(config, {...}, as_node="human_review_node") + invoke(None,
+   config) — рабочий способ resume после паузы.
 
 ## Открытые вопросы этапа 3
 1. Расхождение ТЗ: решение 3.3' (risk_class=local_write, requires_network=

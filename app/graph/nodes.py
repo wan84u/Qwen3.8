@@ -25,9 +25,8 @@ operator.add (копятся), ``messages`` — add_messages (узел возв�
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, Protocol
 
 from langchain_core.messages import AIMessage, BaseMessage, RemoveMessage, ToolMessage
 from langgraph.graph.message import REMOVE_ALL_MESSAGES
@@ -67,6 +66,7 @@ __all__ = [
     "MANAGER_ERROR_LIMIT",
     "NO_PYTHON_SCRIPT_ERROR",
     "TOOL_CAP_WARNING",
+    "NodeFn",
     "human_review",
     "make_finalize_node",
     "make_manager_plan_node",
@@ -93,6 +93,18 @@ TOOL_CAP_WARNING = "tool iteration cap reached; forced static check"
 
 #: Обновление состояния, которое возвращает узел (частичное).
 NodeUpdate = dict[str, Any]
+
+
+class NodeFn(Protocol):
+    """Функция-узел графа: ``RunState -> частичное обновление``.
+
+    Именно Protocol, а не ``Callable[[RunState], dict[str, Any]]``: mypy strict
+    в langgraph 1.2.20 НЕ принимает Callable в add_node — ожидается named-
+    callable (_Node/…). Protocol совместим со всеми вариантами перегрузки
+    (проверено mypy на минимальном примере).
+    """
+
+    def __call__(self, state: RunState) -> NodeUpdate: ...
 
 
 # ---------------------------------------------------------------------------
@@ -260,7 +272,7 @@ def _policy_refusal(
 # ---------------------------------------------------------------------------
 
 
-def make_manager_plan_node(manager: ManagerAgent) -> Callable[[RunState], NodeUpdate]:
+def make_manager_plan_node(manager: ManagerAgent) -> NodeFn:
     """Узел планирования: ``manager.create_plan`` + policy по ПЛАНУ."""
 
     def manager_plan_node(state: RunState) -> NodeUpdate:
@@ -308,7 +320,7 @@ def human_review(state: RunState) -> NodeUpdate:
 # ---------------------------------------------------------------------------
 
 
-def make_worker_node(worker: WorkerAgent) -> Callable[[RunState], NodeUpdate]:
+def make_worker_node(worker: WorkerAgent) -> NodeFn:
     """Узел Рабочего: execute / rework / continuation tool-цикла."""
 
     def worker_node(state: RunState) -> NodeUpdate:
@@ -377,7 +389,7 @@ def make_worker_node(worker: WorkerAgent) -> Callable[[RunState], NodeUpdate]:
 # ---------------------------------------------------------------------------
 
 
-def make_tools_node(registry: ToolRegistry) -> Callable[[RunState], NodeUpdate]:
+def make_tools_node(registry: ToolRegistry) -> NodeFn:
     """Узел исполнения tool_calls ПО ОДНОМУ, строго по порядку, с policy ДО вызова."""
 
     def tools_node(state: RunState) -> NodeUpdate:
@@ -490,9 +502,7 @@ def make_tools_node(registry: ToolRegistry) -> Callable[[RunState], NodeUpdate]:
 # ---------------------------------------------------------------------------
 
 
-def make_static_check_node(
-    work_dir: Path, max_tool_iterations: int
-) -> Callable[[RunState], NodeUpdate]:
+def make_static_check_node(work_dir: Path, max_tool_iterations: int) -> NodeFn:
     """Узел статической проверки: ``errors`` ЗАМЕНЯЮТСЯ на каждом вызове.
 
     Пишет CheckResult в ``test_results`` (оператор.add): без этого
@@ -522,9 +532,7 @@ def make_static_check_node(
 # ---------------------------------------------------------------------------
 
 
-def make_sandbox_node(
-    runner: SandboxRunner, work_dir: Path, timeout_seconds: int
-) -> Callable[[RunState], NodeUpdate]:
+def make_sandbox_node(runner: SandboxRunner, work_dir: Path, timeout_seconds: int) -> NodeFn:
     """Узел прогона в песочнице: fail closed при любом сбое раннера."""
 
     def sandbox_node(state: RunState) -> NodeUpdate:
@@ -593,9 +601,7 @@ def rework(state: RunState) -> NodeUpdate:
 # ---------------------------------------------------------------------------
 
 
-def make_finalize_node(
-    manager: ManagerAgent, final_manager_review: bool
-) -> Callable[[RunState], NodeUpdate]:
+def make_finalize_node(manager: ManagerAgent, final_manager_review: bool) -> NodeFn:
     """Узел завершения: порядок решений фиксирован (см. ТЗ 4B-1, п. 8)."""
 
     def finalize_node(state: RunState) -> NodeUpdate:

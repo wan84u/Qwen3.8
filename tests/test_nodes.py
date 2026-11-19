@@ -29,7 +29,7 @@ import ast
 import json
 import operator
 from pathlib import Path
-from typing import Any
+from typing import Any, get_type_hints
 
 import pytest
 from langchain_core.messages import (
@@ -40,7 +40,6 @@ from langchain_core.messages import (
 )
 from langchain_core.tools import BaseTool
 from langgraph.graph.message import add_messages
-from typing_extensions import get_type_hints
 
 from app.agents import prompts
 from app.agents.manager import ManagerAgent
@@ -1513,14 +1512,13 @@ def test_static_and_sandbox_results_reach_final_review(
     ]
 
 
-def test_final_review_sees_failed_sandbox_result(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_sandbox_check_result_carries_failure_details(
+    tmp_path: Path,
 ) -> None:
-    """Слепота review закрыта и для ПРОВАЛА: latest_check_results несёт passed=False.
+    """sandbox: CheckResult провала несёт passed=False и те же details, что errors.
 
-    finalize при непустых errors не зовёт менеджера, поэтому проверяем через
-    состояние + прямой вызов с пустыми errors (ревизия исчерпана на sandbox,
-    ошибки потом очищены успехом — например для повторного прогона).
+    Проверяется ИМЕННО CheckResult из sandbox_node (finalize здесь не
+    вызывается: при непустых errors он менеджера не зовёт).
     """
     (tmp_path / "main.py").write_text("print(1)\n", encoding="utf-8")
     state = _state(
