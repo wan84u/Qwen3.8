@@ -25,6 +25,7 @@ import functools
 from pathlib import Path
 from typing import Any
 
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
@@ -75,8 +76,14 @@ def recursion_limit_for(max_revisions: int, max_tool_iterations: int) -> int:
     return max(_LIMIT_SAFETY_FACTOR * attempts * per_attempt, _LIMIT_FLOOR)
 
 
-def run_config(max_revisions: int, max_tool_iterations: int, thread_id: str) -> dict[str, object]:
-    """Конфиг прогона: явный ``recursion_limit`` + ``thread_id`` чекпоинтера."""
+def run_config(max_revisions: int, max_tool_iterations: int, thread_id: str) -> RunnableConfig:
+    """Конфиг прогона: явный ``recursion_limit`` + ``thread_id`` чекпоинтера.
+
+    Тип возврата — ``RunnableConfig`` (TypedDict langchain-core), А НЕ ``dict[str, object]``:
+    этот словарь уходит и в ``invoke``, и в ``get_state``/``update_state``
+    (``app/graph/resume.py``), которые ждут именно ``RunnableConfig``.
+    Дефект аннотации найден mypy на этапе 5.
+    """
     return {
         "recursion_limit": recursion_limit_for(max_revisions, max_tool_iterations),
         "configurable": {"thread_id": thread_id},

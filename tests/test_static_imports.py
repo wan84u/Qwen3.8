@@ -253,3 +253,19 @@ def test_graph_builder_imports_are_clean(filename: str, banned: tuple[str, ...])
     names = _imported_names(GRAPH_DIR / filename)
     leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
     assert not leaked, f"graph/{filename} импортирует запрещённое: {leaked}"
+
+
+@pytest.mark.parametrize(
+    ("filename", "banned"),
+    [
+        # 5: фабрика checkpointer не читает config и не знает про SQLite-слой.
+        ("checkpointer.py", ("config", "app.storage")),
+        # 5: resume — тонкая обёртка над графом, без агентов и инструментов.
+        ("resume.py", ("config", "app.storage", "app.agents", "app.tools")),
+    ],
+)
+def test_graph_stage5_modules_imports(filename: str, banned: tuple[str, ...]) -> None:
+    """checkpointer.py/resume.py: ни config, ни app.storage, ни агентов."""
+    names = _imported_names(GRAPH_DIR / filename)
+    leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
+    assert not leaked, f"graph/{filename} импортирует запрещённое: {leaked}"

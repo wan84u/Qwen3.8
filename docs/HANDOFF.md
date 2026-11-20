@@ -148,7 +148,53 @@ bind_tools только у него) исполняет. Human review опцио
   'static_check_node': 4, 'tools_node': 32, 'worker_node': 36} = 77
   супершагов (запас к лимиту ~2.3x); разбивка: plan 1 + worker 4*9 +
   tools 4*8 + static 4 + rework 3 + finalize 1.
-- Этапы 5–8: не начаты.
+- Этап 5 (checkpointer и resume): СДЕЛАНО, ждёт приёмки
+  пользователя (не закоммичено).
+  * Код: `app/graph/checkpointer.py` (`make_serde`, `make_checkpointer` —
+    InMemorySaver с явным allowlist), `app/graph/resume.py`
+    (`pending_review`, `submit_decision`, `resume`).
+  * Тесты: tests/test_checkpointer.py (6), tests/test_resume.py (9),
+    +2 теста импортов в test_static_imports.py.
+  * Итог этапа 5: 735 passed, 1 skipped; ruff/format/mypy чисто;
+    покрытие app.graph при прогоне тестов этапа 5 — см. отчёт.
+  * Дефект аннотации (4B-2): `builder.run_config` возвращал
+    `dict[str, object]`, а должен `RunnableConfig` (так его ждут
+    get_state/update_state) — исправлено.
+- Этапы 6–8: не начаты.
+
+## Решения этапа 5 (приняты)
+- Хранилище до этапа 7 — `InMemorySaver` (прогон живёт столько же,
+  сколько процесс); SQLite — этап 7, пакет
+  langgraph-checkpoint-sqlite НЕ установлен.
+- Явный allowlist ОБЯЗАТЕЛЕН: `make_serde()` всегда передаёт
+  `allowed_msgpack_modules=list(STATE_SERDE_TYPES)`.
+- `as_node=human_review_node` в `submit_decision` указывается ВСЕГДА:
+  без него `snapshot.next` остаётся `('human_review_node',)` и
+  маршрутизация случается только на `invoke(None)`.
+- warning серде о "Blocked deserialization"/"unregistered type" = ПРОВАЛ
+  теста (фикстура no_serde_warnings).
+- `resume` не требует поданного решения: без него
+  `route_after_human` даёт reject (fail closed уже в графе).
+
+## Факты разведки этапа 5 (импорт/inspect + мини-прогоны)
+1. Формат allowlist: `_normalize_module_keys` принимает КЛАССЫ ИЛИ
+   кортежи `(module, name)`; классы нормализуются в
+   `(cls.__module__, cls.__name__)`.
+2. ТРИ режима `allowed_msgpack_modules`: `None` (только SAFE-типы),
+   `True` (ДЕФОЛТ конструктора — разрешает всё с warning'ом, типы ЦЕЛЫ)
+   и явный список. При явном списке БЕЗ типа ext_hook отдаёт
+   сырой payload: pydantic-объект МОЛЧА становится `dict`
+   (`Artifact` вне allowlist -> `type(...) is dict`), без исключения.
+3. Размер state худшего прогона (3, 8): 15 281 байт целиком
+   (сумма по ключам 14 986); доминируют tool_messages (7 034) и
+   messages (6 481) = 90%. Порог теста — 64 Киб.
+4. Чекпоинтов в InMemorySaver для thread_id худшего прогона — 79
+   (по одному на супершаг; 77 супершагов + старт + финал).
+5. Счёт шагов: один супершаг = один вызов узла;
+   recursion_limit=N -> GraphRecursionError после N вызовов.
+6. RunState НЕ содержит pydantic-типов из других
+   модулей: все BaseModel — из app.state; сообщения — SAFE-типы
+   langgraph/langchain (в allowlist не нужны).
 
 ## Решения этапа 4 (приняты пользователем)
 - Этап 4 делится на 4A (основа: sandbox.protocol, static_check, routes,

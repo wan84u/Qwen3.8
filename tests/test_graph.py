@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 from langchain_core.messages import ToolMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.checkpoint.memory import InMemorySaver
 
 from app.agents.manager import ManagerAgent
@@ -308,7 +309,7 @@ def test_normal_execution_with_review_enabled_no_pause(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _paused_run(tmp_path: Path) -> tuple[Any, ScriptedChatModel, ScriptedChatModel, dict[str, Any]]:
+def _paused_run(tmp_path: Path) -> tuple[Any, ScriptedChatModel, ScriptedChatModel, RunnableConfig]:
     """Готовит прогон, остановленный перед human_review_node (paid + review)."""
     manager_model = ScriptedChatModel(
         scripted=[_plan_json(action_type="paid_action_review", risk_class="paid"), _verdict(True)]
