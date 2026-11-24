@@ -7,10 +7,13 @@
 прогон останавливается на одобрение человека. Главный принцип — экономия
 токенов: дорогая модель не делает рутину.
 
-> **Статус: ЭТАП 4 готов** — граф собран и проверен сквозными тестами.
-> Готовы этапы 0–4 (каркас и конфигурация, состояние, агенты, инструменты и
-> политика, граф). Впереди этапы 5–8: чекпоинтер-фабрика с сериализацией,
-> реальная песочница (этап 6, Docker), хранение прогонов (этап 7, SQLite) и CLI.
+> **Статус: готовы этапы 0–6; впереди этап 7 (SQLite и CLI) и этап 8
+> (финальные тесты и документация)** — граф собран, чекпоинтер с resume есть,
+> Docker-песочница работает. Готовы: каркас и конфигурация, состояние, агенты,
+> инструменты и политика, граф, чекпоинтер и resume, песочница.
+>
+> Этап 6: реальный Docker-прогон выполнен пользователем — 5/5
+> (`SANDBOX_TEST_IMAGE` + `pytest -m docker -rs`, раздел «Разработка»).
 
 ## Этапы
 
@@ -19,8 +22,8 @@
 - [x] Этап 2 — агенты и разделение моделей (`app/agents/`)
 - [x] Этап 3 — инструменты и политика доступа (`app/tools/`, `app/policy/`)
 - [x] Этап 4 — сборка графа (`app/graph/`)
-- [ ] Этап 5 — checkpointer, пауза и resume (`app/runner.py`)
-- [ ] Этап 6 — песочница (`app/sandbox/runner.py`)
+- [x] Этап 5 — checkpointer, пауза и resume (`app/graph/checkpointer.py`, `app/graph/resume.py`)
+- [x] Этап 6 — песочница (`app/sandbox/runner.py`; реальный прогон выполнен пользователем: 5/5, `SANDBOX_TEST_IMAGE`)
 - [ ] Этап 7 — хранение прогонов и CLI (`app/storage/`, `python -m app`)
 - [ ] Этап 8 — финальные интеграционные тесты и документация
 
@@ -191,8 +194,13 @@ state = compiled.invoke(
 )
 ```
 
-Реальный Docker-раннер песочницы появится в этапе 6; сейчас контракт —
-`app/sandbox/protocol.py` (`SandboxRunner`).
+Реальный Docker-раннер песочницы — `app/sandbox/runner.py` (`DockerRunner`):
+`--network none`, read-only rootfs, `cap_drop=ALL`, лимиты памяти/CPU/pids,
+рабочая директория смонтирована `ro` (писать можно только в tmpfs `/tmp`).
+Нет Docker или образа локально — `SandboxUnavailableError` (fail closed,
+без fallback на хост). Завершение ожидается опросом `Container.reload()` с
+дедлайном; при таймауте — `kill()` и `remove(force=True)` в `finally`.
+Контракт — `app.sandbox/protocol.py` (`SandboxRunner`).
 
 ## Как добавить новый инструмент
 
@@ -229,9 +237,30 @@ python -m venv .venv
 
 ruff check .        # линт
 mypy                # типы (strict)
-pytest              # unit-тесты (без сети и без ключей)
-pytest -m integration   # интеграционные (нужен Docker)
+pytest              # unit-тесты (без сети и без ключей; docker-тесты skipped)
+pytest -m docker -rs   # Docker-тесты (нужен образ из SANDBOX_TEST_IMAGE)
 ```
+
+### Docker-тесты (этап 6)
+
+Docker-тесты помечены `@pytest.mark.docker` и требуют локально установленного
+образа из `SANDBOX_TEST_IMAGE` (pull в тестах НЕ выполняется — сети нет). Без
+переменной, без демона или без образа они честно skipped, поэтому обычный
+`pytest` Docker не требует.
+
+```bash
+# Windows PowerShell
+docker pull python:3.12-slim
+$env:SANDBOX_TEST_IMAGE="python:3.12-slim"; pytest -m docker -rs
+```
+
+```bash
+# Linux / macOS
+SANDBOX_TEST_IMAGE=python:3.12-slim pytest -m docker -rs
+```
+
+После прогона контейнеров `sbx-` остаться не должно (`docker ps -a`) — раннер
+удаляет контейнер в `finally` (`remove(force=True)`).
 
 Полный список версий — в `requirements.lock.txt` (формировался из
 `pip freeze` чистого venv).

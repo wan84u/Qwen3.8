@@ -1,10 +1,17 @@
 # HANDOFF: состояние проекта
 
-Обновлено: pre-stage-4 fixes ЗАКОММИЧЕН (9cc35c8). ЭТАП 4 в работе:
-4A (основа) -> 4B (узлы, граф, README).
+Обновлено: ЭТАП 6-FIX, РАУНД 2. Реальный Docker-прогон выполнен пользователем
+ПОСЛЕ 6-FIX раунда 2 (`$env:SANDBOX_TEST_IMAGE="python:3.12-slim"`,
+`pytest -m docker -rs`): 5 passed из 5, `test_docker_integration_timeout_kills` —
+1.25 с; `docker ps -a` до и после прогона одинаковый, контейнеров с префиксом
+`sbx-` нет. (Раунд 1 давал 4 passed / 1 failed: на Windows-npipe
+`container.wait(timeout=...)` отдаёт `requests.exceptions.ConnectionError`, а не
+`ReadTimeout`, поэтому ветка таймаута была мертва; исправлено ожиданием через
+опрос `reload()` с дедлайном — см. «Решения этапа 6».)
 Коммиты: 9f72f34 (stage 0), ae118d5 (stage 1), 496be1d (stage 2),
 009effb (stage 2 fixes), bca6756 (stage 3), 9cc35c8 (pre-stage-4 fixes),
-5b593a2 (stage 4A), e5f4ec3 (stage 4B-1).
+5b593a2 (stage 4A), e5f4ec3 (stage 4B-1), 6583d2f (stage 4B-2),
+1a51168 (stage 5).
 
 ## Цель
 Мультиагент на LangGraph: Менеджер (дорогая модель, без tools) планирует,
@@ -148,8 +155,7 @@ bind_tools только у него) исполняет. Human review опцио
   'static_check_node': 4, 'tools_node': 32, 'worker_node': 36} = 77
   супершагов (запас к лимиту ~2.3x); разбивка: plan 1 + worker 4*9 +
   tools 4*8 + static 4 + rework 3 + finalize 1.
-- Этап 5 (checkpointer и resume): СДЕЛАНО, ждёт приёмки
-  пользователя (не закоммичено).
+- Этап 5 (checkpointer и resume): СДЕЛАНО, ЗАКОММИЧЕН (1a51168 "stage 5").
   * Код: `app/graph/checkpointer.py` (`make_serde`, `make_checkpointer` —
     InMemorySaver с явным allowlist), `app/graph/resume.py`
     (`pending_review`, `submit_decision`, `resume`).
@@ -160,7 +166,115 @@ bind_tools только у него) исполняет. Human review опцио
   * Дефект аннотации (4B-2): `builder.run_config` возвращал
     `dict[str, object]`, а должен `RunnableConfig` (так его ждут
     get_state/update_state) — исправлено.
-- Этапы 6–8: не начаты.
+- Этап 6 (Docker-песочница): СДЕЛАНО, ждёт приёмки пользователя (не закоммичено).
+  * Код: `app/sandbox/runner.py` (`DockerRunner`, `make_runner`, `LOG_LIMIT`,
+    `CONTAINER_PREFIX`, `WORK_DIR_IN_CONTAINER`), `app/sandbox/__init__.py`
+    (реэкспорт `DockerRunner`/`make_runner`/контракта протокола, docstring без
+    упоминания fallback-rlimits).
+  * Тесты: tests/test_sandbox_runner.py (55 юнит на mock-клиенте + 5 docker),
+    tests/test_conftest_docker_env.py (3: `SANDBOX_TEST_IMAGE` не в
+    `PROJECT_ENV_NAMES`, strip/пустое значение),
+    tests/test_static_imports.py (+5: импорты runner/__init__/protocol —
+    25 -> 30 кейсов против stage 5),
+    tests/conftest.py (фикстуры `docker_client`/`sandbox_image` — graceful skip).
+  * pyproject.toml: маркер `docker` в `[tool.pytest.ini_options] markers`.
+  * Итог этапа 6 (после 6-FIX раунда 2): 798 passed, 6 skipped (1 live +
+    5 docker без SANDBOX_TEST_IMAGE); коллекция 804; покрытие app.sandbox =
+    100% (141 stmts, 0 missing); ruff check/format и mypy strict чисто.
+  * Ограничения: fail closed (нет Docker/образа -> SandboxUnavailableError),
+    никакого fallback на хост; pull образа НЕ выполняется (нет сети);
+    stdout/stderr обрезаются до 10000 символов (хвост).
+  * Известный остаток (НЕ чиним сейчас, устранять в этапе 7/8):
+    (1) docker-py оборачивает в `DockerException` только HTTP-ошибки;
+    транспортные сбои (`requests.exceptions.ConnectionError`) из
+    `container.create`/`logs`/`remove` вылетают из `run()` как есть. Узел графа
+    превращает их в `needs_manual_review` (fail closed держится), но контракт
+    «любая ошибка docker -> `SandboxUnavailableError`» не буквальный.
+    (2) `entrypoint` с хвостовыми пробелами проходит валидацию и даёт
+    «файл не найден» уже в контейнере.
+  * SandboxUnavailableError vs тихая деградация: отказ -> needs_manual_review
+    (обязательная ошибка, видна в errors/test_results), а НЕ ok=False, который
+    выглядел бы как «скрипт просто не сработал».
+  * run_in_sandbox в реестре по-прежнему НЕ зарегистрирован (этап 7).
+  * Реальный Docker-прогон выполнен пользователем (после 6-FIX раунда 2):
+    `$env:SANDBOX_TEST_IMAGE="python:3.12-slim"` + `pytest -m docker -rs` ->
+    5/5 passed (`test_docker_integration_timeout_kills` — 1.25 с);
+    `docker ps -a` до и после прогона одинаковый, контейнеров `sbx-` нет
+    (remove в `finally` отработал).
+- Этапы 7–8: не начаты.
+  * Список этапа 7 (что предстоит, кроме SQLite и CLI): конвертация
+    `SANDBOX_TIMEOUT_SECONDS` float -> int на уровне настроек/вызывающего кода
+    (сейчас `_effective_timeout` делает `int(...)` сам, а `sandbox_timeout_seconds`
+    в `build_graph` типизирован как `int`); прогон только через `sandbox_node`;
+    судьба заглушки `RunInSandboxTool` — этап 8.
+
+## Решения этапа 6 (приняты)
+- DockerRunner (app/sandbox/runner.py) с указанными аргументами docker run:
+  network_mode="none", read_only=True, cap_drop=["ALL"],
+  security_opt=["no-new-privileges"], pids_limit=256, tmpfs=/tmp rw 64m,
+  mem_limit/nano_cpus из настроек, volumes {work_dir: /work ro},
+  command=["python", entrypoint], working_dir="/work".
+- run_in_sandbox из реестра НЕ регистрируется до этапа 7 (tests/test_defaults.py
+  :20-25 остаётся как есть). Прогон идёт только через `sandbox_node` графа;
+  судьба заглушки `RunInSandboxTool` (NotImplementedError) — этап 8.
+- Маркер pytest.mark.docker для интеграционных тестов; фикстура docker_client
+  пропускает тест без SANDBOX_TEST_IMAGE / без демона / без образа локально.
+- При недоступности Docker/образа — SandboxUnavailableError (fail closed),
+  без fallback на хост (subprocess/rlimits не используются).
+- ДВА таймаута: аргумент `run(timeout_seconds=...)` главнее; если он `<= 0` —
+  берётся `timeout_seconds` конструктора (из `SANDBOX_TIMEOUT_SECONDS`) с полом
+  1 с (`_effective_timeout`). Нулевой таймаут означал бы мгновенный ложный таймаут.
+- Валидация `work_dir` (абсолютный существующий каталог) и `entrypoint`
+  (непустой после strip, не начинается с "-", не абсолютный в любой нотации —
+  `PurePosixPath`/`PureWindowsPath`, без ":", без ".." среди частей) идёт ДО
+  подключения к docker: неверный аргумент — `ValueError`, контейнер не создаётся,
+  клиент не открывается.
+- Закрытие docker-клиента — в `finally` (вместе с удалением контейнера):
+  иначе соединение (в т.ч. npipe-канал) висело бы до сборки мусора.
+- Ожидание завершения — ОПРОС `container.reload()` с дедлайном по
+  `time.monotonic()` (интервал 0.2 с), а НЕ `Container.wait(timeout=...)`.
+  ПОЧЕМУ: на npipe (Windows) `container.wait(timeout=...)` отдаёт
+  `requests.exceptions.ConnectionError` ("Read timed out"), а не
+  `ReadTimeout` — проверено реальным прогоном (`python:3.12-slim`,
+  `pytest -m docker`): ловля одного `ReadTimeout` оставляла ветку таймаута
+  мёртвой, а исключение вылетало из `run()`. Определение таймаута не должно
+  зависеть от типа транспортного исключения: исход решают `State.Running` и
+  дедлайн. `requests` раннер НЕ импортирует (это транзитивная зависимость
+  docker, не наша).
+- Ветка таймаута: `container.kill()` (ошибки подавлять) + короткое дожидание/
+  повторный `reload()` для `State.ExitCode`, затем `remove(force=True)` в `finally`.
+  Наружу отдаются ПУСТЫЕ `stdout`/`stderr` и `exit_code=None`: частичный вывод
+  выглядел бы как полный результат, а код убитого контейнера (137) — это сигнал
+  docker, а не исход скрипта.
+- `/work` смонтирован ro: писать можно только в tmpfs `/tmp` (это зафиксировано
+  docker-тестами `workdir_read_only` и `tmpfs_writable`).
+
+## Факты разведки этапа 6 (импорт/inspect + запуск)
+1. docker SDK 7.2.0 (API 29.9.2) в .venv; типы — types-docker 7.2.0.20261102
+   (py.typed через stubs), mypy strict видит Container/ContainerCollection.
+2. Иерархия ошибок: ImageNotFound -> NotFound -> APIError -> DockerException
+   (все — наследники docker.errors.DockerException), поэтому ImageNotFound
+   ловится ПЕРВЫМ отдельной веткой.
+3. Container.wait(timeout=...) на npipe (Windows) бросает
+   `requests.exceptions.ConnectionError` ("Read timed out"), а НЕ `ReadTimeout`
+   — проверено РЕАЛЬНЫМ прогоном пользователя (`python:3.12-slim`,
+   `pytest -m docker -rs`, раунд 1: `test_docker_integration_timeout_kills`
+   упал на `app/sandbox/runner.py:151` -> `docker/transport/pipesocket.py:151`
+   `TimeoutError` -> `requests.exceptions.ConnectionError`). Вывод: полагаться
+   на тип исключения транспорта НЕЛЬЗЯ; после 6-FIX раунда 2 `wait` не
+   используется — ожидание идёт опросом `reload()` с дедлайном. Контейнер при
+   транспортном сбое ПРОДОЛЖАЕТ работать, поэтому при таймауте нужен kill().
+4. ContainerCollection.create — keyword-only после (image, command);
+   nano_cpus = cpu_limit * 1e9 (1 CPU = 1e9).
+5. Container.logs(stdout=/stderr=) отдаёт bytes — декодируем utf-8
+   с errors="replace" (битый вывод не роняет раннер).
+6. Container.attrs — кэш со времени create; перед чтением состояния и
+   `State.ExitCode` нужен `reload()` (это же — единица опроса при ожидании).
+7. Локально в демоне есть только hello-world:latest; SANDBOX_TEST_IMAGE в
+   окружении не задан -> docker-тесты честно skipped (5 шт.).
+8. docker-демон локально доступен (docker version 29.9.2); реальный прогон
+   docker-тестов выполнил ПОЛЬЗОВАТЕЛЬ (результат — в шапке и в разделе
+   «Статус этапов»); после прогона `docker ps -a` контейнеров `sbx-` не содержал.
 
 ## Решения этапа 5 (приняты)
 - Хранилище до этапа 7 — `InMemorySaver` (прогон живёт столько же,
@@ -187,7 +301,7 @@ bind_tools только у него) исполняет. Human review опцио
    (`Artifact` вне allowlist -> `type(...) is dict`), без исключения.
 3. Размер state худшего прогона (3, 8): 15 281 байт целиком
    (сумма по ключам 14 986); доминируют tool_messages (7 034) и
-   messages (6 481) = 90%. Порог теста — 64 Киб.
+   messages (6 481) = 90%. Порог теста — 64 КиБ.
 4. Чекпоинтов в InMemorySaver для thread_id худшего прогона — 79
    (по одному на супершаг; 77 супершагов + старт + финал).
 5. Счёт шагов: один супершаг = один вызов узла;
@@ -345,8 +459,10 @@ g) Эмпирика худшего прогона (4B-2, реальный гра
    False для RunInSandboxTool, обосновано) против пункта 3.6 test_shell
    ("risk_class external_write; requires_network True"). Реализовано
    решение 3.3' (явное решение с обоснованием в разделе «РЕШЕНИЯ»);
-   зафиксировано в tests/test_shell.py (docstring) и здесь. Решить
-   нужно до этапа 6 (реальный sandbox).
+   зафиксировано в tests/test_shell.py (docstring) и здесь. ЗАКРЫТО в этапе 6
+   (решение 3.3' сохранено: risk_class=local_write, requires_network=False —
+   реальная изоляция в Docker с network_mode="none"/ro-rootfs/лимитами; см.
+   «Решения этапа 6»).
 2. Базовая линия этапа 3: 216 passed (не 198 из коммита 496be1d) — это
    закоммиченный stage 2 + правки P1–P9 (сейчас тоже закоммичены, 009effb),
    зафиксировано в этом HANDOFF; расхождение с ТЗ этапа 3 не ошибка.
@@ -387,9 +503,10 @@ g) Эмпирика худшего прогона (4B-2, реальный гра
   (сентинел `_Unset`, без `object`) — сделано.
 
 ## Правила работы
-- Работа по этапам: после каждого этапа стоп и отчёт; ЭТАП 4 в работе:
-  4A (основа) -> 4B (узлы, граф, README).
-- Тесты без сети и ключей; реальный API не вызывать.
+- Работа по этапам: после каждого этапа стоп и отчёт; Текущий этап: см. шапку.
+- Тесты без сети и ключей; реальный API не вызывать. Docker-тесты — только
+  явно: `$env:SANDBOX_TEST_IMAGE="python:3.12-slim"; pytest -m docker -rs`;
+  без `SANDBOX_TEST_IMAGE` они честно skipped (не падают).
 - Новые зависимости только с согласования; сигнатуры библиотек проверять
   импортом, не по памяти.
 - git commit/push делает только пользователь.

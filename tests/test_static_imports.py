@@ -269,3 +269,64 @@ def test_graph_stage5_modules_imports(filename: str, banned: tuple[str, ...]) ->
     names = _imported_names(GRAPH_DIR / filename)
     leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
     assert not leaked, f"graph/{filename} импортирует запрещённое: {leaked}"
+
+
+# ---------------------------------------------------------------------------
+# ЭТАП 6: Docker-раннер песочницы (app/sandbox/runner.py, __init__.py)
+# ---------------------------------------------------------------------------
+
+
+def test_sandbox_runner_imports_are_clean() -> None:
+    """sandbox/runner.py — нижний слой: только protocol/stdlib/docker.
+
+    Запрещены ``config`` (настройки приходят аргументами), ``app.storage``
+    (SQLite — этап 7), ``app.agents`` / ``app.tools`` / ``app.graph`` /
+    ``app.policy`` и САМ пакет ``app.sandbox``: ``app/sandbox/__init__.py``
+    реэкспортирует раннер, и импорт пакета дал бы цикл. Разрешён только
+    ``app.sandbox.protocol`` (контракт).
+    """
+    names = _imported_modules(SANDBOX_DIR / "runner.py")
+    banned = ("config", "app.storage", "app.agents", "app.tools", "app.graph", "app.policy")
+    leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
+    assert not leaked, f"sandbox/runner.py импортирует запрещённое: {leaked}"
+    assert "app.sandbox" not in names, "sandbox/runner.py импортирует пакет app.sandbox (цикл)"
+
+
+def test_sandbox_runner_imports_docker_and_protocol() -> None:
+    """Раннер ОБЯЗАН импортировать docker (клиент/ошибки) и контракт протокола."""
+    names = _imported_modules(SANDBOX_DIR / "runner.py")
+    assert "docker" in names
+    assert "docker.errors" in names
+    assert "app.sandbox.protocol" in names
+
+
+@pytest.mark.parametrize(
+    ("filename", "banned"),
+    [
+        # 6: пакет песочницы — нижний слой, не смотрит на граф/агентов/
+        # инструменты/настройки/хранилище.
+        ("__init__.py", ("app.graph", "app.agents", "app.tools", "config", "app.storage")),
+        ("protocol.py", ("app.graph", "app.agents", "app.tools", "config", "app.storage")),
+    ],
+)
+def test_sandbox_package_lower_layer_imports(filename: str, banned: tuple[str, ...]) -> None:
+    """app/sandbox (__init__/protocol) не тянут верхние слои и config."""
+    names = _imported_names(SANDBOX_DIR / filename)
+    leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
+    assert not leaked, f"sandbox/{filename} импортирует запрещённое: {leaked}"
+
+
+def test_sandbox_init_reexports_runner_and_protocol() -> None:
+    """app/sandbox/__init__.py реэкспортирует DockerRunner и контракт протокола.
+
+    ``_imported_modules`` берёт только модульные импорты (from X import Y),
+    где X — полный путь; ``__init__.py`` собирает их из runner/protocol.
+    """
+    # Проверяем по фактическим импортам модулей, а не по __all__: контракт
+    # протокола и раннер обязаны быть видны из пакета.
+    from app.sandbox import DockerRunner, SandboxResult, SandboxRunner, SandboxUnavailableError
+
+    assert DockerRunner.__name__ == "DockerRunner"
+    assert SandboxRunner.__name__ == "SandboxRunner"
+    assert SandboxResult.__name__ == "SandboxResult"
+    assert SandboxUnavailableError.__name__ == "SandboxUnavailableError"

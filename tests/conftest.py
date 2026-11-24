@@ -12,15 +12,25 @@ create_connection / http.client), поэтому ни один тест не с�
 закликать реальный API. Исключение — тесты с маркером ``live``
 (регистрация в pyproject; по умолчанию пропускаются, включаются явно:
 ``pytest -m live``).
+
+Docker-интеграционные тесты (этап 6): маркер ``docker`` + фикстура
+``docker_client``. Фикстура пропускает тест (graceful skip), если не задан
+``SANDBOX_TEST_IMAGE``, недоступен Docker-демон или образа нет локально. Поэтому
+обычный ``pytest`` не требует Docker, а юнит-тесты раннера работают на
+mock-клиенте.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+import os
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import NoReturn
 
+import docker
+import docker.errors
 import pytest
+from docker.client import DockerClient
 
 import config
 
@@ -105,3 +115,53 @@ def no_real_network(
     monkeypatch.setattr(socket.socket, "connect", _guard)
     monkeypatch.setattr(http_client.HTTPConnection, "connect", _guard)
     yield
+
+
+_SANDBOX_TEST_IMAGE_ENV = "SANDBOX_TEST_IMAGE"
+
+
+def _test_image() -> str:
+    return os.environ.get(_SANDBOX_TEST_IMAGE_ENV, "").strip()
+
+
+@pytest.fixture
+def docker_client() -> Iterator[DockerClient]:
+    """Реальный Docker-клиент для ``@pytest.mark.docker``; иначе skip.
+
+    Пропуск (а не падение) в трёх случаях: не задан ``SANDBOX_TEST_IMAGE``,
+    Docker-демон недоступен или образа нет локально (pull в тестах не
+    выполняется — сети нет). Так обычный ``pytest`` не требует Docker:
+    юнит-тесты раннера работают на mock-клиенте, а docker-тесты честно
+    помечаются skipped.
+    """
+    image = _test_image()
+    if not image:
+        pytest.skip(f"docker-тест: {_SANDBOX_TEST_IMAGE_ENV} не задан")
+    try:
+        client = docker.from_env()
+    except docker.errors.DockerException as exc:
+        pytest.skip(f"docker-тест: демон недоступен ({type(exc).__name__})")
+    try:
+        client.images.get(image)
+    except docker.errors.ImageNotFound:
+        pytest.skip(f"docker-тест: образа {image!r} нет локально")
+    except docker.errors.DockerException as exc:
+        pytest.skip(f"docker-тест: docker API недоступен ({type(exc).__name__})")
+    try:
+        yield client
+    finally:
+        client.close()
+
+
+@pytest.fixture
+def sandbox_image() -> str:
+    """Образ песочницы из окружения теста (нужен docker-тестам).
+
+    Значение приходит из ``SANDBOX_TEST_IMAGE``; отсутствие переменной —
+    не ошибка конфигурации, а повод пропустить docker-тест (см.
+    ``docker_client``), поэтому здесь только чтение.
+    """
+    image = _test_image()
+    if not image:
+        pytest.skip(f"docker-тест: {_SANDBOX_TEST_IMAGE_ENV} не задан")
+    return image
