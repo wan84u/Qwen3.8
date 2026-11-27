@@ -330,3 +330,99 @@ def test_sandbox_init_reexports_runner_and_protocol() -> None:
     assert SandboxRunner.__name__ == "SandboxRunner"
     assert SandboxResult.__name__ == "SandboxResult"
     assert SandboxUnavailableError.__name__ == "SandboxUnavailableError"
+
+
+# ---------------------------------------------------------------------------
+# ЭТАП 7: хранилище (app/storage) и CLI (app/cli.py)
+# ---------------------------------------------------------------------------
+
+STORAGE_DIR = APP_DIR / "storage"
+
+
+@pytest.mark.parametrize("filename", ["db.py", "runs.py", "__init__.py"])
+def test_storage_imports_only_lower_layers(filename: str) -> None:
+    """app/storage/* — НИЖНИЙ слой: ни графа, ни агентов, ни инструментов, ни config.
+
+    Хранилище обязано быть используемым без графа (журнал читается из
+    ``plusvibe list``, когда прогонов нет вовсе), поэтому путь к БД и любые
+    настройки приходят аргументами.
+    """
+    names = _imported_names(STORAGE_DIR / filename)
+    banned = ("app.graph", "app.agents", "app.tools", "config")
+    leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
+    assert not leaked, f"storage/{filename} импортирует запрещённое: {leaked}"
+
+
+def test_storage_uses_only_stdlib_pydantic_and_state() -> None:
+    """app/storage/runs.py: stdlib + pydantic + app.state (ничего лишнего)."""
+    allowed = (
+        "__future__",
+        "json",
+        "sqlite3",
+        "dataclasses",
+        "datetime",
+        "typing",
+        "pydantic",
+        "app.state",
+    )
+    names = _imported_modules(STORAGE_DIR / "runs.py")
+    leaked = sorted(n for n in names if not any(n == p or n.startswith(p + ".") for p in allowed))
+    assert not leaked, f"storage/runs.py импортирует неразрешённое: {leaked}"
+
+
+def test_storage_db_uses_only_stdlib() -> None:
+    """app/storage/db.py: только stdlib (соединение и схема)."""
+    allowed = ("__future__", "sqlite3", "pathlib")
+    names = _imported_modules(STORAGE_DIR / "db.py")
+    leaked = sorted(n for n in names if not any(n == p or n.startswith(p + ".") for p in allowed))
+    assert not leaked, f"storage/db.py импортирует неразрешённое: {leaked}"
+
+
+def test_checkpointer_still_does_not_import_storage_or_config() -> None:
+    """ЭТАП 7: make_sqlite_checkpointer НЕ тянет config/app.storage.
+
+    Соединение приходит аргументом, поэтому модуль остаётся нижним слоем
+    даже с SQLite-вариантом (импорт ``langgraph.checkpoint.sqlite`` разрешён).
+    """
+    names = _imported_names(GRAPH_DIR / "checkpointer.py")
+    banned = ("config", "app.storage")
+    leaked = sorted(n for n in names for ban in banned if n == ban or n.startswith(ban + "."))
+    assert not leaked, f"graph/checkpointer.py импортирует запрещённое: {leaked}"
+
+
+def test_cli_may_import_config_and_storage() -> None:
+    """РАЗРЕШЁННОЕ ИСКЛЮЧЕНИЕ: app/cli.py — единственное место, читающее config.
+
+    CLI собирает всё воедино (настройки, граф, журнал), поэтому ему можно
+    ``config`` и ``app.storage``. Это зафиксировано как ЯВНОЕ исключение,
+    чтобы будущая проверка «слои не тянут верх» не сломалась на CLI.
+    """
+    names = _imported_names(APP_DIR / "cli.py")
+    assert "config" in names, "CLI обязан читать config (единственное место)"
+    assert any(n == "app.storage" or n.startswith("app.storage.") for n in names), (
+        "CLI обязан работать с журналом через app.storage"
+    )
+
+
+def test_only_cli_imports_config() -> None:
+    """``config`` импортируют ТОЛЬКО config-потребители верхнего слоя.
+
+    Разрешено: app/cli.py (точка сборки), app/agents/llm.py (фабрика моделей
+    принимает ``config.Settings``). Нижние слои — нет.
+    """
+    allowed = {APP_DIR / "cli.py", APP_DIR / "agents" / "llm.py"}
+    offenders: list[str] = []
+    for path in APP_DIR.rglob("*.py"):
+        if path in allowed:
+            continue
+        names = _imported_names(path)
+        if any(n == "config" or n.startswith("config.") for n in names):
+            offenders.append(str(path.relative_to(APP_DIR)))
+    assert not offenders, f"config импортируют неразрешённые модули: {sorted(offenders)}"
+
+
+def test_cli_does_not_import_docker_directly() -> None:
+    """CLI не работает с docker напрямую: раннер приходит из app.sandbox.runner."""
+    names = _imported_modules(APP_DIR / "cli.py")
+    assert not [n for n in names if n == "docker" or n.startswith("docker.")]
+    assert "app.sandbox.runner" in names

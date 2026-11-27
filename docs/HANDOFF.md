@@ -1,17 +1,12 @@
 # HANDOFF: состояние проекта
 
-Обновлено: ЭТАП 6-FIX, РАУНД 2. Реальный Docker-прогон выполнен пользователем
-ПОСЛЕ 6-FIX раунда 2 (`$env:SANDBOX_TEST_IMAGE="python:3.12-slim"`,
-`pytest -m docker -rs`): 5 passed из 5, `test_docker_integration_timeout_kills` —
-1.25 с; `docker ps -a` до и после прогона одинаковый, контейнеров с префиксом
-`sbx-` нет. (Раунд 1 давал 4 passed / 1 failed: на Windows-npipe
-`container.wait(timeout=...)` отдаёт `requests.exceptions.ConnectionError`, а не
-`ReadTimeout`, поэтому ветка таймаута была мертва; исправлено ожиданием через
-опрос `reload()` с дедлайном — см. «Решения этапа 6».)
+Обновлено: ЭТАП 7 СДЕЛАНО + 7-FIX, ждёт приёмки (не закоммичено).
+Стартовый коммит этапа — 32aa030 "stage 6". Этап 8 НЕ НАЧАТ.
+
 Коммиты: 9f72f34 (stage 0), ae118d5 (stage 1), 496be1d (stage 2),
 009effb (stage 2 fixes), bca6756 (stage 3), 9cc35c8 (pre-stage-4 fixes),
 5b593a2 (stage 4A), e5f4ec3 (stage 4B-1), 6583d2f (stage 4B-2),
-1a51168 (stage 5).
+1a51168 (stage 5), 32aa030 (stage 6).
 
 ## Цель
 Мультиагент на LangGraph: Менеджер (дорогая модель, без tools) планирует,
@@ -147,7 +142,7 @@ bind_tools только у него) исполняет. Human review опцио
   4B-1 (app/graph/nodes.py + tests/test_nodes.py) — закоммичен e5f4ec3
   "stage 4B-1" (4B-1-FIX2: 684 passed, 1 skipped, покрытие nodes.py 100%).
   4B-2 (app/graph/builder.py + tests/test_graph.py + tests/test_readme.py +
-  README) — СДЕЛАНО, ждёт приёмки пользователя (не закоммичено).
+  README) — ЗАКОММИЧЕН (6583d2f "stage 4B-2").
   Итог после 4B-2-FIX: 718 passed, 1 skipped. 9 узлов, path_map на всех
   условных рёбрах, recursion_limit_for(3, 8) = 176.
   Факт худшего прогона (stream_mode="updates", Counter по узлам):
@@ -166,7 +161,7 @@ bind_tools только у него) исполняет. Human review опцио
   * Дефект аннотации (4B-2): `builder.run_config` возвращал
     `dict[str, object]`, а должен `RunnableConfig` (так его ждут
     get_state/update_state) — исправлено.
-- Этап 6 (Docker-песочница): СДЕЛАНО, ждёт приёмки пользователя (не закоммичено).
+- Этап 6 (Docker-песочница): СДЕЛАНО, ЗАКОММИЧЕНО (32aa030 "stage 6").
   * Код: `app/sandbox/runner.py` (`DockerRunner`, `make_runner`, `LOG_LIMIT`,
     `CONTAINER_PREFIX`, `WORK_DIR_IN_CONTAINER`), `app/sandbox/__init__.py`
     (реэкспорт `DockerRunner`/`make_runner`/контракта протокола, docstring без
@@ -195,18 +190,117 @@ bind_tools только у него) исполняет. Human review опцио
   * SandboxUnavailableError vs тихая деградация: отказ -> needs_manual_review
     (обязательная ошибка, видна в errors/test_results), а НЕ ok=False, который
     выглядел бы как «скрипт просто не сработал».
-  * run_in_sandbox в реестре по-прежнему НЕ зарегистрирован (этап 7).
+  * run_in_sandbox в реестре по-прежнему НЕ зарегистрирован (этап 8).
   * Реальный Docker-прогон выполнен пользователем (после 6-FIX раунда 2):
     `$env:SANDBOX_TEST_IMAGE="python:3.12-slim"` + `pytest -m docker -rs` ->
     5/5 passed (`test_docker_integration_timeout_kills` — 1.25 с);
     `docker ps -a` до и после прогона одинаковый, контейнеров `sbx-` нет
     (remove в `finally` отработал).
-- Этапы 7–8: не начаты.
-  * Список этапа 7 (что предстоит, кроме SQLite и CLI): конвертация
-    `SANDBOX_TIMEOUT_SECONDS` float -> int на уровне настроек/вызывающего кода
-    (сейчас `_effective_timeout` делает `int(...)` сам, а `sandbox_timeout_seconds`
-    в `build_graph` типизирован как `int`); прогон только через `sandbox_node`;
-    судьба заглушки `RunInSandboxTool` — этап 8.
+- Этап 7 (SQLite-хранилище и CLI): СДЕЛАНО + 7-FIX, ждёт приёмки
+  (не закоммичено).
+  * Код: `app/storage/db.py` (`connect`, `init_schema`, `SCHEMA_SQL`),
+    `app/storage/runs.py` (`RunRecord`, `save_run`, `get_run`, `list_runs`),
+    `app/storage/__init__.py` (реэкспорт), `app/graph/checkpointer.py`
+    (+`make_sqlite_checkpointer`), `app/cli.py` (4 подкоманды),
+    `app/__main__.py` (`raise SystemExit(main())`), `pyproject.toml`
+    (3 пина + `[project.scripts]`).
+  * Тесты: tests/test_storage.py (13), tests/test_checkpointer.py (+5),
+    tests/test_cli.py (23), test_static_imports.py (+8 кейсов).
+  * Итог после 7-FIX: 857 passed, 6 skipped; коллекция 863; покрытие
+    app.storage = 100%; ruff check/format и mypy strict чисто.
+  * Откат-проверки (1)–(5) выполнены, все ловятся (см. отчёт этапа 7).
+  * Остаётся пользователю: живой вызов API с реальным ключом, проверка
+    404 -> подсказка про /v1, пересборка requirements.lock.txt.
+- Этап 8: НЕ НАЧАТ (по требованию ТЗ; после этапа 7 — стоп).
+  * Открытые пункты этапа 8 (из 7-FIX):
+    - нет try/except вокруг `invoke` в `run`/`resume` (GraphRecursionError
+       оставит прогон в статусе planning, запись журнала — до старта);
+    - политика очистки чекпоинтов (runs.db растёт линейно, ~1,2 МБ на прогон);
+    - пересборка requirements.lock.txt (после установки langgraph-sdk
+       поднялся 0.1.12 -> 0.4.14, появился langgraph-prebuilt 1.1.1);
+    - страж test_readme.py слабый: UNIMPLEMENTED_PHRASES — не фразы из
+       реального README;
+    - прогон только через `sandbox_node`; судьба заглушки
+       `RunInSandboxTool` (NotImplementedError).
+  * Сделано в 7-FIX (в этапе 7, не в 8): конвертация
+    `SANDBOX_TIMEOUT_SECONDS` float -> int на уровне вызывающего кода
+    (`app/cli.py::_build_compiled`, `int(settings.SANDBOX_TIMEOUT_SECONDS)`).
+
+## Решения этапа 7 (приняты)
+- ОДИН файл БД (`RUNS_DB_PATH`) держит и журнал `runs`, и таблицы
+  чекпоинтера `checkpoints`/`writes`. ПОЧЕМУ: прогон и его состояние не
+  могут «разъехаться» между двумя файлами (нет ситуации «журнал есть,
+  чекпоинта нет»), а `runs.db` — единственный артефакт для бэкапа/удаления.
+- Апсерт ЦЕЛОГО состояния (`INSERT ... ON CONFLICT(run_id) DO UPDATE`):
+  один прогон сохраняется дважды (до старта и после). `created_at` пишется
+  ТОЛЬКО при вставке (в `excluded` его нет), `updated_at` — всегда; по нему
+  и строится `list_runs`.
+- Журнал — ВИТРИНА для человека, а не источник правды: JSON-колонки в
+  `RunRecord` уже раскодированы (dict/list), но НЕ провалидированы pydantic.
+  Реальные типы живут в чекпоинтере (allowlist `STATE_SERDE_TYPES`).
+- `messages`/`tool_messages` в журнал НЕ пишутся (46% объёма state; замер
+  этапа 5: 15 281 байт, из них ~90% — messages + tool_messages). Смысл уже
+  разложен по `worker_output`/`artifacts`/`test_results`/`errors`/`warnings`.
+- Коды возврата CLI: 0 `done`, 1 `needs_manual_review`, 2 `rejected`,
+  3 ошибка конфигурации/инфраструктуры ДО старта (нет ключа, не
+  `awaiting_review`, запись не найдена), 4 пауза (ждёт `resume --approve`).
+- `resume` строит граф ВСЕГДА с `human_review_enabled=True`: иначе
+  `interrupt_before` не встанет, `snapshot.next` окажется пустым, и
+  `submit_decision` упадёт на «прогон не ждёт решения».
+- `--feedback` означает «одобряю план, но с правками» (`approved=True`).
+  ПОЧЕМУ не `approved=False`: `route_after_human` смотрит на feedback
+  ПЕРВЫМ и уводит в rework, но `review_approved=False` заставил бы policy
+  ЗАПРЕТИТЬ Рабочему вызовы инструментов — исправлять было бы нечего
+  (каждая ревизия упирается в «expected artifact is missing»). Так же
+  устроены тесты этапа 5.
+- Подсказка про `/v1` живёт В CLI: 404 приходит НЕ исключением, а текстом в
+  `state["errors"]` (менеджер ловит любую ошибку вызова внутри).
+- `mode=settings.STRUCTURED_OUTPUT_MODE` прокидывается ЯВНО: дефолт
+  конструктора `ManagerAgent` — "json", без явной передачи настройка молча
+  игнорировалась бы.
+- `_build_compiled` — ЕДИНСТВЕННОЕ место сборки (шов для тестов). Модели
+  строятся ДО обращения к БД: `MissingApiKeyError` не должен создавать
+  лишний `runs.db`.
+- Соединения CLI кэшируются по resolved-пути и закрываются в `finally`
+  `main()`: `SqliteSaver` держит ссылку на conn, а на Windows незакрытый
+  дескриптор мешает удалить файл (важно для `tmp_path` в тестах).
+- `make_sqlite_checkpointer` ВЫЗЫВАЕТ `setup()` явно. ПОЧЕМУ (факт API
+  3.1.3): `setup()` существует идемпотентен (`if self.is_setup: return`),
+  создаёт `checkpoints`/`writes` и ставит `PRAGMA journal_mode=WAL`;
+  `cursor()` вызывает его лениво, то есть для работы явный вызов НЕ нужен,
+  но нужен нам: таблицы обязаны существовать сразу после сборки
+  (журнал и чекпоинтер в одном файле — проверяется тестом), а ошибка прав
+  на файл должна вылететь при сборке, а не посреди прогона.
+- `SqliteSaver` НЕ контекстный менеджер (это у `from_conn_string`):
+  соединением владеет вызывающий код.
+- 7-FIX: `resume` требует РОВНО ОДИН режим из трёх (`--approve`, `--reject`,
+  `--feedback TEXT` непустой после strip); ни одного флага, пустой feedback
+  или любая пара флагов (в т.ч. `--reject --feedback`) -> сообщение в stdout,
+  код 3, состояние/журнал/чекпоинт не меняются (проверка ДО сборки графа и
+  ДО чтения БД).
+- 7-FIX: `run` с уже существующим run_id в журнале -> сообщение, код 3,
+  без запуска графа (проверка до сборки, по существующему файлу БД).
+- 7-FIX: `--reject` и `--feedback` несовместимы; раньше `--reject --feedback x`
+  молча превращался в одобрение с правками (`approved=True`).
+
+## Факты этапа 7 (импорт/inspect + мини-прогоны)
+1. `SqliteSaver.__init__(conn, *, serde=None)` — принимает `sqlite3.Connection`
+   и наш сериализатор; без явного `serde` библиотека возьмёт дефолтный
+   `JsonPlusSerializer()` БЕЗ allowlist.
+2. `setup()` идемпотентен (`is_setup`), создаёт `checkpoints`/`writes`,
+   включает WAL; после него в файле живут `runs`, `checkpoints`, `writes`.
+3. Версии в .venv: langgraph-checkpoint-sqlite 3.1.3, aiosqlite 0.22.1,
+   sqlite-vec 0.1.9, langgraph 1.2.20.
+4. ВАЖНО: при установке langgraph-sdk поднялся 0.1.12 -> 0.4.14, появился
+   langgraph-prebuilt 1.1.1 (транзитивно). Существующие тесты не затронуты.
+5. Объём: ~15 КБ на чекпоинт × 79 чекпоинтов ≈ 1,2 МБ на прогон (замер
+   этапа 5 — 15 281 байт state). Политики очистки НЕТ — ОТКРЫТЫЙ ПУНКТ
+   этапа 8 (иначе `runs.db` растёт линейно по числу прогонов).
+6. `initial_state(task, *, human_review_enabled, run_id=None)` ПРИНИМАЕТ
+   `run_id`, поэтому `--thread-id` служит и ключом журнала, и `thread_id`
+   чекпоинтера — согласовывать ничего не пришлось.
+7. `SqliteSaver` берёт свой `threading.Lock`; `check_same_thread=False`
+   в `connect` всё равно нужен (соединение пересекает границу потоков).
 
 ## Решения этапа 6 (приняты)
 - DockerRunner (app/sandbox/runner.py) с указанными аргументами docker run:
@@ -214,7 +308,7 @@ bind_tools только у него) исполняет. Human review опцио
   security_opt=["no-new-privileges"], pids_limit=256, tmpfs=/tmp rw 64m,
   mem_limit/nano_cpus из настроек, volumes {work_dir: /work ro},
   command=["python", entrypoint], working_dir="/work".
-- run_in_sandbox из реестра НЕ регистрируется до этапа 7 (tests/test_defaults.py
+- run_in_sandbox из реестра НЕ регистрируется (tests/test_defaults.py
   :20-25 остаётся как есть). Прогон идёт только через `sandbox_node` графа;
   судьба заглушки `RunInSandboxTool` (NotImplementedError) — этап 8.
 - Маркер pytest.mark.docker для интеграционных тестов; фикстура docker_client
@@ -277,9 +371,9 @@ bind_tools только у него) исполняет. Human review опцио
    «Статус этапов»); после прогона `docker ps -a` контейнеров `sbx-` не содержал.
 
 ## Решения этапа 5 (приняты)
-- Хранилище до этапа 7 — `InMemorySaver` (прогон живёт столько же,
-  сколько процесс); SQLite — этап 7, пакет
-  langgraph-checkpoint-sqlite НЕ установлен.
+- До этапа 7 хранилище — `InMemorySaver` (прогон живёт столько же,
+  сколько процесс); в этапе 7 установлен langgraph-checkpoint-sqlite 3.1.3
+  (+ aiosqlite 0.22.1, sqlite-vec 0.1.9) и добавлен `make_sqlite_checkpointer`.
 - Явный allowlist ОБЯЗАТЕЛЕН: `make_serde()` всегда передаёт
   `allowed_msgpack_modules=list(STATE_SERDE_TYPES)`.
 - `as_node=human_review_node` в `submit_decision` указывается ВСЕГДА:
@@ -405,13 +499,15 @@ langchain-core 1.7.6, pydantic 2.14)
      только по имени (tool_call['name'] == tool_name схемы). Поведение не
      менялось (согласование).
 
-## Git-факты (проверено: git log, git status)
+## Git-факты (проверено: git log)
 Коммиты: 9f72f34 ("stage 0", содержит .env.example/app+tests __init__),
 ae118d5 ("stage 1", правки блока 1 и S1–S7, 137 passed), 496be1d ("stage 2",
 агенты + тесты, 198 passed до P-правок), 009effb ("stage 2 fixes", правки
 P1–P9), bca6756 ("stage 3", инструменты и политика), 9cc35c8
-("pre-stage-4 fixes", A–H + доработка одним мини-коммитом). Рабочее дерево
-чистое на старте этапа 4 (9cc35c8).
+("pre-stage-4 fixes", A–H + доработка одним мини-коммитом), 5b593a2
+("stage 4A"), e5f4ec3 ("stage 4B-1"), 6583d2f ("stage 4B-2"),
+1a51168 ("stage 5"), 32aa030 ("stage 6" — актуальная HEAD).
+Этап 7 (SQLite-хранилище и CLI + 7-FIX) — в рабочем дереве, не закоммичен.
 
 ## Проверено по langgraph 1.2.20 (импорт/inspect, без кода)
 a) StateGraph(RunState) собирается: get_type_hints не падает (Annotated-
@@ -503,7 +599,8 @@ g) Эмпирика худшего прогона (4B-2, реальный гра
   (сентинел `_Unset`, без `object`) — сделано.
 
 ## Правила работы
-- Работа по этапам: после каждого этапа стоп и отчёт; Текущий этап: см. шапку.
+- Работа по этапам: после каждого этапа стоп и отчёт; Текущий этап: этап 7
+  СДЕЛАН (не закоммичен), этап 8 НЕ НАЧАТ.
 - Тесты без сети и ключей; реальный API не вызывать. Docker-тесты — только
   явно: `$env:SANDBOX_TEST_IMAGE="python:3.12-slim"; pytest -m docker -rs`;
   без `SANDBOX_TEST_IMAGE` они честно skipped (не падают).

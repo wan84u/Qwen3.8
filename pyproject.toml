@@ -16,7 +16,17 @@ dependencies = [
     "docker==7.2.0",
     # Чтение .env в dict без побочных эффектов (dotenv_values), без load_dotenv.
     "python-dotenv==1.2.4",
+    # ЭТАП 7: журнал прогонов в SQLite + SQLite-чекпоинтер графа.
+    # langgraph-checkpoint-sqlite приносит SqliteSaver (setup() идемпотентен);
+    # aiosqlite и sqlite-vec — спутники того же стека, пиним точно.
+    "langgraph-checkpoint-sqlite==3.1.3",
+    "aiosqlite==0.22.1",
+    "sqlite-vec==0.1.9",
 ]
+
+[project.scripts]
+# CLI: `plusvibe run|list|show|resume`; эквивалент `python -m app`.
+plusvibe = "app.cli:main"
 
 [project.optional-dependencies]
 dev = [
