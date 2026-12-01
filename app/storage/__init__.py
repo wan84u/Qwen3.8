@@ -12,13 +12,28 @@
 from __future__ import annotations
 
 from app.storage.db import connect, init_schema
-from app.storage.runs import RunRecord, get_run, list_runs, save_run
+from app.storage.runs import (
+    PROTECTED_STATUSES,
+    RunRecord,
+    delete_run,
+    get_run,
+    list_old_run_ids,
+    list_protected_run_ids,
+    list_runs,
+    mark_failed,
+    save_run,
+)
 
 __all__ = [
+    "PROTECTED_STATUSES",
     "RunRecord",
     "connect",
+    "delete_run",
     "get_run",
     "init_schema",
+    "list_old_run_ids",
+    "list_protected_run_ids",
     "list_runs",
+    "mark_failed",
     "save_run",
 ]

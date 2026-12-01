@@ -222,7 +222,13 @@ def test_submit_decision_sets_next_to_worker(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_resume_from_another_compiled_instance(tmp_path: Path) -> None:
+def test_resume_from_second_compiled_instance_in_same_process(tmp_path: Path) -> None:
+    """Resume работает через ВТОРОЙ compiled в том же процессе.
+
+    Настоящий перезапуск процесса (файл БД открывается заново) проверяется
+    в tests/test_checkpointer.py::test_sqlite_resume_survives_process_restart
+    на реальном SqliteSaver.
+    """
     """Имитация перезапуска: новый build_graph поверх того же checkpointer."""
     saver = make_checkpointer()
     compiled, _, _worker, config = _paused(tmp_path, checkpointer=saver, thread_id="shared")

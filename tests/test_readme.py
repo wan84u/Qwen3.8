@@ -117,14 +117,22 @@ def test_readme_mermaid_matches_compiled_graph(tmp_path: Path) -> None:
     assert generated in blocks, "mermaid в README разошёлся с draw_mermaid()"
 
 
-#: Фразы, которыми README мог бы пообещать НЕреализованное.
-#: ЭТАП 7 закрыл CLI и SQLite, поэтому ``python -m app run``/``SQLite``
-#: из списка УБРАНЫ: README вправе описывать их как готовые. В списке —
-#: только то, чего в коде ДЕЙСТВИТЕЛЬНО нет (очистка старых чекпоинтов —
-#: открытый пункт этапа 8, векторного поиска нет в планах вообще).
-UNIMPLEMENTED_PHRASES = (
-    "автоматическая очистка",
-    "векторный поиск",
+#: Разделы, которые финальный README обязан иметь (этап 8: документация —
+#: часть продукта). Раньше страж проверял фразы ("автоматическая очистка",
+#: "векторный поиск"), которых в README всё равно не бывает — ничего не ловил.
+_REQUIRED_SECTIONS = (
+    "## Быстрый старт",
+    "## CLI",
+    "### Коды возврата",
+    "## Ограничения",
+    "## Переменные окружения",
+)
+#: Обещаний "будущего этапа 9+" README делать не должен: проект финализирован.
+#: ПРИМЕЧАНИЕ: _FUTURE_STAGE_PHRASES и _FUTURE_MARKERS пересекаются намеренно:
+#: "этап 9" ловится фразой-обещанием, а в self-test пометка "этап 8" допустима.
+_FUTURE_STAGE_PHRASES = (
+    "будущий этап",
+    "этап 9",
 )
 #: Признаки пометки «это будущий этап» (номер 5-8 или будущее время).
 _FUTURE_MARKERS = (
@@ -138,17 +146,16 @@ _FUTURE_MARKERS = (
 
 
 def find_unmarked_mentions(text: str, phrases: tuple[str, ...]) -> list[str]:
-    """Вхождения ``phrases`` БЕЗ пометки будущего этапа (пустой список — ок).
+    """Вхождения ``phrases`` без пометки будущего этапа (пустой список — ок).
 
     Для каждой строки с фразой берётся контекст +-2 строки; вхождение
-    допустимо, только если в нём есть маркер из :data:`_FUTURE_MARKERS`. Вынесено
-    отдельной функцией, чтобы проверять саму проверку (негативный self-test).
+    допустимо, только если в нём есть маркер из :data:`_FUTURE_MARKERS`.
     """
     lines = text.splitlines()
     offenders: list[str] = []
     for phrase in phrases:
         for i, line in enumerate(lines):
-            if phrase not in line:
+            if phrase not in line.lower():
                 continue
             context = " ".join(lines[max(0, i - 2) : i + 3]).lower()
             if not any(marker in context for marker in _FUTURE_MARKERS):
@@ -156,32 +163,34 @@ def find_unmarked_mentions(text: str, phrases: tuple[str, ...]) -> list[str]:
     return offenders
 
 
-@pytest.mark.parametrize("phrase", UNIMPLEMENTED_PHRASES)
-def test_readme_mentions_of_future_stages_are_marked(phrase: str) -> None:
-    """README не выдаёт будущие этапы за готовые: каждое вхождение помечено.
+def test_readme_has_required_sections() -> None:
+    """Финальный README содержит все обязательные разделы (см. _REQUIRED_SECTIONS)."""
+    text = _readme()
+    missing = [section for section in _REQUIRED_SECTIONS if section not in text]
+    assert not missing, f"в README нет разделов: {missing}"
 
-    Проверка СОДЕРЖАТЕЛЬНАЯ: отсутствие фразы — тоже валидный результат
-    (значит README о ней не говорит), но ЕСЛИ фраза есть, каждое её
-    вхождение обязано быть рядом с «этап 5-8» или «будет/появится».
-    """
-    assert find_unmarked_mentions(_readme(), (phrase,)) == [], (
-        f"README обещает нереализованное без пометки этапа: {phrase!r}"
-    )
+
+def test_readme_does_not_promise_future_stages() -> None:
+    """README финализированного проекта не обещает этап 9+ (см. _FUTURE_STAGE_PHRASES)."""
+    text = _readme()
+    for phrase in _FUTURE_STAGE_PHRASES:
+        assert phrase not in text, f"README обещает будущий этап: {phrase!r}"
 
 
 @pytest.mark.parametrize(
     ("text", "expected_count"),
     [
         # Негативный self-test: обещание без пометки находится.
-        ("Запуск: автоматическая очистка прогонов", 1),
-        # Положительные: пометка «этап 8» / «будет» в контексте.
-        ("_Появится в этапе 8: автоматическая очистка._", 0),
-        ("векторный поиск будет добавлен позже.", 0),
+        ("Запуск: очистка прогонов — этап 9", 1),
+        ("Автоочистка — будущий этап, сроки не заданы.", 1),
+        # Положительные: обещание рядом с пометкой будущего этапа — допустимо.
+        ("_Появится в этапе 8: этап 9 запланирован._", 0),
+        ("Очистка прогонов будет добавлена в будущий этап.", 0),
         # Фразы нет -> нечего сообщать.
         ("Просто текст без обещаний.", 0),
     ],
 )
 def test_find_unmarked_mentions_self_check(text: str, expected_count: int) -> None:
-    """Self-test проверки: ловит обещания и не даёт ложных срабатываний."""
-    found = find_unmarked_mentions(text, UNIMPLEMENTED_PHRASES)
+    """Self-test проверки (на синтетическом тексте, без README)."""
+    found = find_unmarked_mentions(text, _FUTURE_STAGE_PHRASES)
     assert len(found) == expected_count, found

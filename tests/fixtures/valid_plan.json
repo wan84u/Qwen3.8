@@ -23,8 +23,7 @@
     "sample.csv"
   ],
   "suggested_tools": [
-    "write_file",
-    "run_in_sandbox"
+    "write_file"
   ],
   "risk": {
     "action_type": "normal_execution",

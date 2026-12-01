@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import sqlite3  # noqa: F401 - используется ниже для проверки таблиц
 from pathlib import Path
 from typing import Any
 

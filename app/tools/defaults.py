@@ -5,11 +5,7 @@
 (local_write); risk_class и requires_network — из самих классов (реестр
 берёт их из ToolSpec, а тот — единственная точка, где они фиксируются).
 
-RunInSandboxTool НЕ регистрируется до этапа 6: это заглушка, всегда
-бросающая NotImplementedError (app/tools/shell.py) — в графе она только
-тратила бы tool-итерации на гарантированный сбой; реальный прогон в
-Docker появляется в app/sandbox/runner.py (этап 6), и к тому моменту
-реестр будет дополнен.
+Инструмент-заглушка удалён в этапе 8: прогон только через sandbox_node.
 """
 
 from __future__ import annotations

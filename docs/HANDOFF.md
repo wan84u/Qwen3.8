@@ -1,12 +1,29 @@
 # HANDOFF: состояние проекта
 
-Обновлено: ЭТАП 7 СДЕЛАНО + 7-FIX, ждёт приёмки (не закоммичено).
-Стартовый коммит этапа — 32aa030 "stage 6". Этап 8 НЕ НАЧАТ.
+Обновлено: ЭТАП 8 СДЕЛАН; коммит выполняет пользователь (stage 8).
+Стартовый коммит этапа 8 — fe9f419 ("stage 7").
 
 Коммиты: 9f72f34 (stage 0), ae118d5 (stage 1), 496be1d (stage 2),
 009effb (stage 2 fixes), bca6756 (stage 3), 9cc35c8 (pre-stage-4 fixes),
 5b593a2 (stage 4A), e5f4ec3 (stage 4B-1), 6583d2f (stage 4B-2),
-1a51168 (stage 5), 32aa030 (stage 6).
+1a51168 (stage 5), 32aa030 (stage 6), fe9f419 (stage 7).
+
+## Как продолжить работу
+- Точки входа: `app/cli.py` (6 подкоманд, коды возврата 0-5) —
+  ЕДИНСТВЕННОЕ место, читающее `config.get_settings()`.
+- Граф: `app/graph/builder.py` (`build_graph`, `run_config`),
+  `app/graph/routes.py` (имена узлов + `TRANSITIONS`),
+  `app/graph/nodes.py` (9 узлов), `app/graph/static_check.py`,
+  `app/graph/checkpointer.py` (`make_sqlite_checkpointer`),
+  `app/graph/resume.py` (`pending_review`/`submit_decision`/`resume`).
+- Хранилище: `app/storage/db.py` (схема/WAL) и `app/storage/runs.py`
+  (`save_run`/`get_run`/`list_runs`/`list_old_run_ids`/`delete_run`/`mark_failed`).
+- Тесты: `.venv\Scripts\python.exe -m pytest` (без сети/ключей/Docker);
+  `-m docker` — с `SANDBOX_TEST_IMAGE`; `-m live` — живой вызов API.
+- Известные остатки — раздел «Открытые пункты после проекта» ниже.
+- При 404: сначала `python -m app doctor` (печатает BASE_URL и OK/FAIL по
+  обеим моделям); подсказка «возможно, нужен суффикс /v1» печатается и в
+  `run`/`resume`, и в `doctor`.
 
 ## Цель
 Мультиагент на LangGraph: Менеджер (дорогая модель, без tools) планирует,
@@ -101,13 +118,9 @@ bind_tools только у него) исполняет. Human review опцио
     pattern/recursive/count/truncated/files). work_dir создаётся при
     первом обращении; чтение только UTF-8 (не-UTF-8 -> ToolException,
     fail closed); write перезаписывает (рабочая директория).
-  * `app/tools/shell.py`: RunInSandboxTool — ЗАГЛУШКА, всегда
-    NotImplementedError(SHELL_STUB_REASON) (реальный прогон в Docker —
-    этап 6). risk_class="local_write", requires_network=False (решение
-    3.3': исполнение только в Docker с --network none/ro rootfs/лимитами,
-    без Docker — fail closed, внешнего эффекта нет; external_write/paid
-    зарезервированы за инструментами с реальным внешним эффектом; при
-    смене модели изоляции в sandbox/runner.py — риск пересматривается).
+  * Заглушка песочницы удалена в этапе 8; прогон только через
+    `sandbox_node` (tests/test_defaults.py проверяет, что такого
+    инструмента в реестре НЕТ).
   * `app/policy/risk.py`: PolicyDecision (frozen dataclass: allowed,
     review_required, reason, action_type) и decide(action_type,
     risk_class, human_review_enabled) — чистая функция, 4 правила (см.
@@ -117,10 +130,11 @@ bind_tools только у него) исполняет. Human review опцио
   * Тесты: tests/test_registry.py (7), tests/test_fs.py (19, включая
     параметризацию 10 bad-путей: "..", "../secret.txt",
     "a/../../secret.txt", "/etc/passwd", "\\windows\\system32", "C:foo",
-    "C:\\evil", "a.txt:stream", NUL, пробелы), tests/test_shell.py (3),
+    "C:\\evil", "a.txt:stream", NUL, пробелы), (tests/test_shell.py удалён
+    в этапе 8 вместе с заглушкой),
     tests/test_policy.py (47: 40 матрица + normal_execution+external_
     write->review, normal_execution+paid->deny, чистота, frozen),
-    test_static_imports.py (+5: fs/shell/registry не импортируют
+    test_static_imports.py (+5: fs/registry не импортируют
     app.agents/app.graph; policy/risk.py — app.agents/app.tools/app.graph;
     policy/__init__.py — то же).
   * Итог этапа 3: 297 passed, 1 skipped; ruff check/format/mypy strict
@@ -190,41 +204,116 @@ bind_tools только у него) исполняет. Human review опцио
   * SandboxUnavailableError vs тихая деградация: отказ -> needs_manual_review
     (обязательная ошибка, видна в errors/test_results), а НЕ ok=False, который
     выглядел бы как «скрипт просто не сработал».
-  * run_in_sandbox в реестре по-прежнему НЕ зарегистрирован (этап 8).
+  * Инструмент песочницы в реестре НЕ зарегистрирован (заглушка удалена в
+    этапе 8).
   * Реальный Docker-прогон выполнен пользователем (после 6-FIX раунда 2):
     `$env:SANDBOX_TEST_IMAGE="python:3.12-slim"` + `pytest -m docker -rs` ->
     5/5 passed (`test_docker_integration_timeout_kills` — 1.25 с);
     `docker ps -a` до и после прогона одинаковый, контейнеров `sbx-` нет
     (remove в `finally` отработал).
-- Этап 7 (SQLite-хранилище и CLI): СДЕЛАНО + 7-FIX, ждёт приёмки
-  (не закоммичено).
+- Этап 7 (SQLite-хранилище и CLI): СДЕЛАНО + 7-FIX + 7-FIX-2,
+  закоммичено как stage 7.
   * Код: `app/storage/db.py` (`connect`, `init_schema`, `SCHEMA_SQL`),
-    `app/storage/runs.py` (`RunRecord`, `save_run`, `get_run`, `list_runs`),
+    `app/storage/runs.py` (`RunRecord`, `save_run`, `get_run`, `list_runs`,
+    `list_old_run_ids`, `list_protected_run_ids`, `delete_run`, `mark_failed`),
     `app/storage/__init__.py` (реэкспорт), `app/graph/checkpointer.py`
-    (+`make_sqlite_checkpointer`), `app/cli.py` (4 подкоманды),
+    (+`make_sqlite_checkpointer`), `app/cli.py` (6 подкоманд),
     `app/__main__.py` (`raise SystemExit(main())`), `pyproject.toml`
     (3 пина + `[project.scripts]`).
-  * Тесты: tests/test_storage.py (13), tests/test_checkpointer.py (+5),
-    tests/test_cli.py (23), test_static_imports.py (+8 кейсов).
-  * Итог после 7-FIX: 857 passed, 6 skipped; коллекция 863; покрытие
+  * Тесты: tests/test_storage.py, tests/test_checkpointer.py (+5),
+    tests/test_cli.py, tests/test_cli_build.py, test_static_imports.py.
+  * Итог на конец этапа 7: 858 passed, 6 skipped; коллекция 864; покрытие
     app.storage = 100%; ruff check/format и mypy strict чисто.
   * Откат-проверки (1)–(5) выполнены, все ловятся (см. отчёт этапа 7).
   * Остаётся пользователю: живой вызов API с реальным ключом, проверка
     404 -> подсказка про /v1, пересборка requirements.lock.txt.
-- Этап 8: НЕ НАЧАТ (по требованию ТЗ; после этапа 7 — стоп).
-  * Открытые пункты этапа 8 (из 7-FIX):
-    - нет try/except вокруг `invoke` в `run`/`resume` (GraphRecursionError
-       оставит прогон в статусе planning, запись журнала — до старта);
-    - политика очистки чекпоинтов (runs.db растёт линейно, ~1,2 МБ на прогон);
-    - пересборка requirements.lock.txt (после установки langgraph-sdk
-       поднялся 0.1.12 -> 0.4.14, появился langgraph-prebuilt 1.1.1);
-    - страж test_readme.py слабый: UNIMPLEMENTED_PHRASES — не фразы из
-       реального README;
-    - прогон только через `sandbox_node`; судьба заглушки
-       `RunInSandboxTool` (NotImplementedError).
-  * Сделано в 7-FIX (в этапе 7, не в 8): конвертация
-    `SANDBOX_TIMEOUT_SECONDS` float -> int на уровне вызывающего кода
-    (`app/cli.py::_build_compiled`, `int(settings.SANDBOX_TIMEOUT_SECONDS)`).
+- Этап 8 (уборка, prune, устойчивость CLI, документация): СДЕЛАНО;
+  коммит выполняет пользователь (stage 8).
+  * Код: `app/cli.py` — подкоманды `prune` (`--keep >= 1`, `--dry-run`,
+    `--json`: `runs`/`protected`/`dry_run`; поля про чекпоинты НЕТ — см.
+    «Решения этапа 8») и `doctor`
+    (ключ/BASE_URL/модели + живой мини-вызов ОБЕИХ),
+    код возврата 5 и `try/except Exception` вокруг `invoke`/`resume`
+    (`_report_invoke_failure`: одна строка без трейсбека);
+    `app/storage/runs.py` — `list_old_run_ids`, `list_protected_run_ids`,
+    `delete_run`, `mark_failed`, `PROTECTED_STATUSES`, `list_runs` с
+    `limit <= 0 -> []`.
+  * Удалено: `app/tools/shell.py` и `tests/test_shell.py` — заглушка
+    удалена в этапе 8, прогон только через `sandbox_node`.
+  * Тесты: tests/test_storage.py (+6: prune/delete/mark_failed);
+    tests/test_cli.py (+24: prune ×10, doctor ×6, код 5 ×3, resume без
+    ключа/паузы ×3, отчёт об ошибке и хвост errors ×2, включая
+    `test_prune_is_idempotent_and_second_run_deletes_nothing` — повторный
+    `prune --keep 1` отдаёт «удалено прогонов: 0» и код 0);
+    tests/test_readme.py (содержательный страж: обязательные разделы вместо
+    декоративных фраз).
+  * Итог этапа 8: 884 passed, 6 skipped; коллекция 890 (текущий прогон);
+    покрытие app.cli = 100%, app.storage = 100%; ruff check/format и
+    mypy strict чисто. 6 skipped = 1 live (нужен реальный ключ,
+    `pytest -m live`) + 5 docker (нужен `SANDBOX_TEST_IMAGE` и локальный
+    демон, `pytest -m docker`).
+  * Откаты проверены: порядок «чекпоинты до журнала» и защита
+    awaiting_review ловятся тестами (см. отчёт этапа 8).
+
+## Решения этапа 8 (приняты)
+- `prune` удаляет ЧЕКПОИНТЫ, потом строку журнала (`delete_thread` ->
+  `delete_run`): обратный порядок оставил бы сирот (`checkpoints`/`writes`
+  с `thread_id` несуществующего прогона). ЕДИНОЙ ТРАНЗАКЦИИ на все прогоны
+  НЕТ и быть не может: `SqliteSaver.delete_thread` коммитит сам — его
+  `cursor(transaction=True)` делает `self.conn.commit()` в `finally`
+  (langgraph-checkpoint-sqlite 3.1.3, `__init__.py`:188-208 и 498-515).
+  Гарантия — не атомарность, а ПОРЯДОК: к моменту удаления строки журнала
+  чекпоинтов треда уже нет; каждая пара шагов коммитится отдельно.
+  Порядок закреплён тестом через spy на `delete_run`.
+- `prune` НЕ АТОМАРЕН (следствие предыдущего): сбой посередине оставит часть
+  прогонов уже удалённой, часть — нет, и `prune` ничего не откатит. Это
+  осознанно и безопасно: повторный запуск ИДЕМПОТЕНТЕН — он видит только
+  оставшиеся прогоны и доводит дело до конца (второй `prune --keep 1` отдаёт
+  «удалено прогонов: 0», код 0), а сирот не возникает, потому что чекпоинты
+  удаляются ДО строки журнала. Закреплено тестом
+  `test_prune_is_idempotent_and_second_run_deletes_nothing`.
+- `prune --json` = `{dry_run, runs, protected}`. Отдельного поля про
+  чекпоинты НЕТ СОЗНАТЕЛЬНО: удаление идёт по одному `thread_id` на прогон,
+  поэтому такое поле ВСЕГДА равнялось бы `runs` (в т.ч. в `--dry-run`), а
+  читалось бы как «число строк `checkpoints`» — источник путаницы (в
+  прошлой версии там было 1 при 64 удалённых строках). Строки сносит
+  `delete_thread` целиком — это внутренняя деталь чекпоинтера.
+  Человеческий вывод про чекпоинты сохранён: «удалено прогонов: N,
+  чекпоинтов-тредов: N» (там подпись честно говорит «тредов», а не «строк»).
+- `prune` НЕ удаляет прогоны в `awaiting_review` (`PROTECTED_STATUSES`):
+  человек ещё не принял решение; такие прогоны печатаются как
+  «пропущено», и их видно в `--json` (`protected`).
+- `prune --keep < 1` -> код 3: `--keep 0` означал бы «удалить всё», а
+  случайный ноль в скрипте не должен стирать журнал. `--dry-run` считает,
+  но не меняет ничего.
+- Код 5 (внутренняя ошибка ВЫПОЛНЕНИЯ) отделён от кода 3 (ошибка ДО
+  старта): 5 возвращается, когда `invoke`/`resume` бросил исключение
+  (в т.ч. `GraphRecursionError`). Печатается ОДНА строка без трейсбека:
+  трейсбек в CLI читается как падение инструмента, а не как результат.
+- При падении прогон НЕ остаётся в `planning`: `mark_failed` ставит
+  `needs_manual_review` + текст ошибки в `errors`. Новых статусов НЕ
+  вводим ( `RunStatus` не расширяется). Если запись ещё не создана (упало
+  до первого `save_run`) — создаётся минимальная.
+- `except Exception`, а НЕ `BaseException`: `KeyboardInterrupt`/`SystemExit`
+  — не ошибки прогона, их глотать нельзя.
+- `doctor` делает ЖИВОЙ мини-вызов ОБЕИХ моделей напрямую через
+  `build_chat_model` (без графа и песочницы): смысл команды — отделить
+  прокси/ключ от логики графа. `max_tokens` ставится через `bind(...)`
+  (сам `build_chat_model` его не задаёт). Ключ печатается только как
+  «задан/не задан». Коды: 0 — обе модели OK, 3 — нет ключа, 5 — модель не
+  ответила (404 -> подсказка про `/v1`).
+- `doctor --json` печатает ТОЛЬКО JSON (человеческие строки подавлены):
+  иначе вывод не парсится.
+- Заглушка инструмента песочницы УДАЛЕНА (`app/tools/shell.py`,
+  `tests/test_shell.py`): реальный прогон — только `sandbox_node`;
+  заглушка в реестре только тратила бы tool-итерации на гарантированный
+  сбой. Тест-страж «инструмента песочницы нет в реестре» оставлен.
+- Страж README переписан с «декоративных фраз» (`автоматическая очистка`,
+  `векторный поиск` — их в README всё равно нет) на ПРОВЕРЯЕМОЕ:
+  обязательные разделы (`_REQUIRED_SECTIONS`) и запрет обещаний
+  будущих этапов (`_FUTURE_STAGE_PHRASES`), плюс self-test самой проверки.
+- `list_runs(limit <= 0) -> []`: SQLite трактует `LIMIT -1` как «без
+  ограничения», а `--limit -5` не должен показывать весь журнал.
 
 ## Решения этапа 7 (приняты)
 - ОДИН файл БД (`RUNS_DB_PATH`) держит и журнал `runs`, и таблицы
@@ -308,9 +397,8 @@ bind_tools только у него) исполняет. Human review опцио
   security_opt=["no-new-privileges"], pids_limit=256, tmpfs=/tmp rw 64m,
   mem_limit/nano_cpus из настроек, volumes {work_dir: /work ro},
   command=["python", entrypoint], working_dir="/work".
-- run_in_sandbox из реестра НЕ регистрируется (tests/test_defaults.py
-  :20-25 остаётся как есть). Прогон идёт только через `sandbox_node` графа;
-  судьба заглушки `RunInSandboxTool` (NotImplementedError) — этап 8.
+- Инструмент песочницы из реестра НЕ регистрируется. Прогон идёт только
+  через `sandbox_node` графа; заглушка удалена в этапе 8.
 - Маркер pytest.mark.docker для интеграционных тестов; фикстура docker_client
   пропускает тест без SANDBOX_TEST_IMAGE / без демона / без образа локально.
 - При недоступности Docker/образа — SandboxUnavailableError (fail closed),
@@ -418,7 +506,7 @@ bind_tools только у него) исполняет. Human review опцио
 - SandboxUnavailableError -> needs_manual_review без доработок.
 - final_review вызывается ВНУТРИ finalize_node; при FINAL_MANAGER_REVIEW=
   false — пропуск (manager_calls за прогон = 1).
-- RunInSandboxTool не регистрируется до этапа 6; tools_node ловит ЛЮБОЕ
+- Инструмент песочницы в реестре НЕ регистрируется; tools_node ловит ЛЮБОЕ
   исключение инструмента и возвращает ToolMessage.
 - tool_iterations увеличивает tools_node; при принудительном переходе по
   tool_cap static_check добавляет запись в warnings (route-функции чистые,
@@ -499,6 +587,27 @@ langchain-core 1.7.6, pydantic 2.14)
      только по имени (tool_call['name'] == tool_name схемы). Поведение не
      менялось (согласование).
 
+## Открытые пункты после проекта (кратко)
+1. Автоочистки чекпоинтов НЕТ: `runs.db` растёт линейно (~1,2 МБ на прогон),
+   уборка — вручную `prune --keep N` (прогоны в `awaiting_review`
+   не удаляются). Политику автоочистки (по возрасту/размеру) надо
+   согласовать до внедрения. Сам `prune` НЕ атомарен (см. «Решения этапа 8»),
+   но идемпотентен: безопасно перезапустить после сбоя.
+2. Транспортные сбои docker-py (`requests.exceptions.ConnectionError`) не
+   превращаются в `SandboxUnavailableError`: узел графа ловит любое
+   исключение и даёт `needs_manual_review` (fail closed держится, но
+   контракт не буквальный).
+3. `entrypoint` с хвостовыми пробелами проходит валидацию и даёт «файл не
+   найден» уже в контейнере.
+4. Покрытие `app/cli.py` — 100% в текущем прогоне; держать его дальше
+   придётся вместе с новыми ветками (каждая новая ветка = новый тест).
+5. `requirements.lock.txt` пересобран и закоммичен в stage 7 (5 новых
+   строк: aiosqlite, langgraph-checkpoint-sqlite, langgraph-prebuilt,
+   langgraph-sdk, sqlite-vec); регенерируется `pip freeze` при смене
+   зависимостей.
+6. Живой вызов API с реальным ключом и проверка 404 -> подсказка про `/v1`
+   остаются за пользователем (`python -m app doctor`).
+
 ## Git-факты (проверено: git log)
 Коммиты: 9f72f34 ("stage 0", содержит .env.example/app+tests __init__),
 ae118d5 ("stage 1", правки блока 1 и S1–S7, 137 passed), 496be1d ("stage 2",
@@ -506,8 +615,11 @@ ae118d5 ("stage 1", правки блока 1 и S1–S7, 137 passed), 496be1d (
 P1–P9), bca6756 ("stage 3", инструменты и политика), 9cc35c8
 ("pre-stage-4 fixes", A–H + доработка одним мини-коммитом), 5b593a2
 ("stage 4A"), e5f4ec3 ("stage 4B-1"), 6583d2f ("stage 4B-2"),
-1a51168 ("stage 5"), 32aa030 ("stage 6" — актуальная HEAD).
-Этап 7 (SQLite-хранилище и CLI + 7-FIX) — в рабочем дереве, не закоммичен.
+1a51168 ("stage 5"), 32aa030 ("stage 6"), fe9f419 ("stage 7" —
+этап 7 + 7-FIX + 7-FIX-2).
+stage 8 — коммитит пользователь (после приёмки). До коммита этап 8 живёт
+в рабочем дереве: app/cli.py, app/storage/runs.py, README, HANDOFF,
+тесты, удалённые app/tools/shell.py и tests/test_shell.py.
 
 ## Проверено по langgraph 1.2.20 (импорт/inspect, без кода)
 a) StateGraph(RunState) собирается: get_type_hints не падает (Annotated-
@@ -552,13 +664,13 @@ g) Эмпирика худшего прогона (4B-2, реальный гра
 
 ## Открытые вопросы этапа 3
 1. Расхождение ТЗ: решение 3.3' (risk_class=local_write, requires_network=
-   False для RunInSandboxTool, обосновано) против пункта 3.6 test_shell
+   False для инструмента песочницы, обосновано) против пункта 3.6
    ("risk_class external_write; requires_network True"). Реализовано
    решение 3.3' (явное решение с обоснованием в разделе «РЕШЕНИЯ»);
-   зафиксировано в tests/test_shell.py (docstring) и здесь. ЗАКРЫТО в этапе 6
+   зафиксировано в docstring тестов и здесь. ЗАКРЫТО в этапе 6
    (решение 3.3' сохранено: risk_class=local_write, requires_network=False —
    реальная изоляция в Docker с network_mode="none"/ro-rootfs/лимитами; см.
-   «Решения этапа 6»).
+   «Решения этапа 6»). Сам инструмент удалён в этапе 8.
 2. Базовая линия этапа 3: 216 passed (не 198 из коммита 496be1d) — это
    закоммиченный stage 2 + правки P1–P9 (сейчас тоже закоммичены, 009effb),
    зафиксировано в этом HANDOFF; расхождение с ТЗ этапа 3 не ошибка.
@@ -599,8 +711,8 @@ g) Эмпирика худшего прогона (4B-2, реальный гра
   (сентинел `_Unset`, без `object`) — сделано.
 
 ## Правила работы
-- Работа по этапам: после каждого этапа стоп и отчёт; Текущий этап: этап 7
-  СДЕЛАН (не закоммичен), этап 8 НЕ НАЧАТ.
+- Работа по этапам: этапы 0–8 СДЕЛАНЫ; коммит stage 8 выполняет
+  пользователь. Дальше — только по новому ТЗ.
 - Тесты без сети и ключей; реальный API не вызывать. Docker-тесты — только
   явно: `$env:SANDBOX_TEST_IMAGE="python:3.12-slim"; pytest -m docker -rs`;
   без `SANDBOX_TEST_IMAGE` они честно skipped (не падают).

@@ -29,7 +29,18 @@ from app.state import (
     RunState,
     initial_state,
 )
-from app.storage import RunRecord, connect, get_run, init_schema, list_runs, save_run
+from app.storage import (
+    RunRecord,
+    connect,
+    delete_run,
+    get_run,
+    init_schema,
+    list_old_run_ids,
+    list_protected_run_ids,
+    list_runs,
+    mark_failed,
+    save_run,
+)
 
 #: Колонки, которых в журнале быть НЕ ДОЛЖНО.
 FORBIDDEN_COLUMNS = ("messages", "tool_messages")
@@ -312,3 +323,81 @@ def test_list_runs_respects_limit(tmp_path: Path) -> None:
 
     assert len(list_runs(conn, limit=2)) == 2
     assert len(list_runs(conn, limit=10)) == 4
+
+
+# ---------------------------------------------------------------------------
+# prune: list_old_run_ids / list_protected_run_ids / delete_run / mark_failed
+# ---------------------------------------------------------------------------
+
+
+def _journal(
+    tmp_path: Path, *run_ids: str, monkeypatch: pytest.MonkeyPatch | None = None
+) -> sqlite3.Connection:
+    """Журнал из нескольких прогонов: время растёт по порядку аргументов."""
+    conn = _conn(tmp_path)
+    if monkeypatch is not None:
+        # Запас штампов: ensure вне двух save_run (тест правит статус сам).
+        stamps = iter(f"2026-01-{n:02d}T00:00:00+00:00" for n in range(1, 30))
+        monkeypatch.setattr(app.storage.runs, "_utc_now", lambda: next(stamps))
+    for run_id in run_ids:
+        save_run(conn, _state(run_id=run_id))
+    return conn
+
+
+def test_list_old_run_ids_keeps_the_freshest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """keep=1 -> все, кроме самого свежего по updated_at."""
+    conn = _journal(tmp_path, "a", "b", "c", monkeypatch=monkeypatch)
+    assert list_old_run_ids(conn, 1) == ["a", "b"]
+    assert list_old_run_ids(conn, 2) == ["a"]
+
+
+def test_list_old_run_ids_empty_when_few_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """len(runs) <= keep -> [] (удалять нечего)."""
+    conn = _journal(tmp_path, "a", "b", monkeypatch=monkeypatch)
+    assert list_old_run_ids(conn, 2) == []
+    assert list_old_run_ids(conn, 5) == []
+    assert list_old_run_ids(conn, 0) == ["a", "b"]
+    # Отрицательный keep трактуется как 0 (CLI отсекает его раньше кодом 3).
+    assert list_old_run_ids(conn, -1) == ["a", "b"]
+
+
+def test_list_old_run_ids_skips_awaiting_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """awaiting_review НЕ попадает в список на удаление, а виден в protected."""
+    conn = _journal(tmp_path, "old-done", "old-review", "newest", monkeypatch=monkeypatch)
+    # Статус меняем UPDATE-ом: повторный save_run обновил бы updated_at и
+    # сделал бы "old-review" самым свежим, а тест — про защиту, не про время.
+    conn.execute("UPDATE runs SET status = 'awaiting_review' WHERE run_id = 'old-review'")
+    conn.commit()
+
+    assert list_old_run_ids(conn, 1) == ["old-done"]
+    assert list_protected_run_ids(conn, 1) == ["old-review"]
+
+
+def test_delete_run_removes_only_that_row(tmp_path: Path) -> None:
+    conn = _journal(tmp_path, "a", "b")
+    delete_run(conn, "a")
+    conn.commit()
+    assert get_run(conn, "a") is None
+    assert get_run(conn, "b") is not None
+
+
+def test_mark_failed_sets_status_and_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """mark_failed: status=needs_manual_review, errors=[строка], updated_at растёт."""
+    stamps = iter(["2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00"])
+    monkeypatch.setattr(app.storage.runs, "_utc_now", lambda: next(stamps))
+    conn = _conn(tmp_path)
+    save_run(conn, _state())
+
+    mark_failed(conn, "run-1", "GraphRecursionError: boom")
+
+    record = get_run(conn, "run-1")
+    assert record is not None
+    assert record.status == "needs_manual_review"
+    assert record.errors == ["GraphRecursionError: boom"]
+    assert record.updated_at == "2026-01-02T00:00:00+00:00"

@@ -31,7 +31,17 @@ from pydantic import BaseModel
 
 from app.state import RunState
 
-__all__ = ["RunRecord", "get_run", "list_runs", "save_run"]
+__all__ = [
+    "PROTECTED_STATUSES",
+    "RunRecord",
+    "delete_run",
+    "get_run",
+    "list_old_run_ids",
+    "list_protected_run_ids",
+    "list_runs",
+    "mark_failed",
+    "save_run",
+]
 
 #: Колонки журнала в порядке схемы (используется и в INSERT, и в SELECT).
 _COLUMNS: tuple[str, ...] = (
@@ -228,3 +238,70 @@ def list_runs(conn: sqlite3.Connection, limit: int = 20) -> list[RunRecord]:
         (int(limit),),
     ).fetchall()
     return [_row_to_record(row) for row in rows]
+
+
+#: Статусы, прогоны в которых удалять НЕЛЬЗЯ: человек ещё не принял решение
+#: (prune обязан их пропускать, а не стирать вместе с чекпоинтами).
+PROTECTED_STATUSES: tuple[str, ...] = ("awaiting_review",)
+
+
+def _rows_by_age(conn: sqlite3.Connection, keep: int) -> list[sqlite3.Row]:
+    """Строки журнала от САМЫХ СТАРЫХ к свежим, кроме ``keep`` самых свежих.
+
+    Единая точка для prune: порядок свежести — тот же, что у :func:`list_runs`
+    (``updated_at`` DESC), поэтому «свежесть» одна на весь журнал; наружу
+    отдаём от старых к свежим (так читается вывод ``prune``).
+    """
+    if keep < 0:
+        keep = 0
+    rows = conn.execute(
+        "SELECT run_id, status FROM runs ORDER BY updated_at DESC, run_id DESC"
+    ).fetchall()
+    return list(reversed(list(rows)[int(keep) :]))
+
+
+def list_old_run_ids(conn: sqlite3.Connection, keep: int) -> list[str]:
+    """``run_id`` всех прогонов, кроме ``keep`` самых свежих.
+
+    Прогоны в :data:`PROTECTED_STATUSES` НЕ возвращаются (awaiting_review —
+    человек ещё не решил; удалять их — терять незавершённую работу).
+    ``len(runs) <= keep`` -> ``[]``.
+    """
+    return [
+        str(row["run_id"])
+        for row in _rows_by_age(conn, keep)
+        if row["status"] not in PROTECTED_STATUSES
+    ]
+
+
+def list_protected_run_ids(conn: sqlite3.Connection, keep: int) -> list[str]:
+    """``run_id`` прогонов, которые prune ПРОПУСКАЕТ (awaiting_review)."""
+    return [
+        str(row["run_id"])
+        for row in _rows_by_age(conn, keep)
+        if row["status"] in PROTECTED_STATUSES
+    ]
+
+
+def delete_run(conn: sqlite3.Connection, run_id: str) -> None:
+    """Удалить строку журнала по ``run_id`` (транзакция — на вызывающем)."""
+    conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+
+
+def mark_failed(conn: sqlite3.Connection, run_id: str, error: str) -> None:
+    """Пометить прогон как упавший: ``status=needs_manual_review`` + ошибка.
+
+    Используется CLI, когда ``invoke`` бросил исключение (в т.ч.
+    ``GraphRecursionError``): прогон нельзя оставлять в ``planning`` — человек
+    должен увидеть, что он завершился аварийно. ``errors`` — JSON-список из
+    ОДНОЙ строки (как и обычные ошибки прогона).
+
+    ``RunStatus`` в ``app.state`` НЕ расширяется: ``needs_manual_review`` —
+    существующий валидный статус.
+    """
+    with conn:
+        conn.execute(
+            "UPDATE runs SET errors = ?, status = 'needs_manual_review', updated_at = ? "
+            "WHERE run_id = ?",
+            (_encode([error]), _utc_now(), run_id),
+        )

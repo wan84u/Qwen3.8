@@ -17,12 +17,18 @@ def test_registry_contains_exactly_three_fs_tools(tmp_path: Path) -> None:
     assert len(registry) == 3
 
 
-def test_run_in_sandbox_not_registered(tmp_path: Path) -> None:
-    """RunInSandboxTool НЕ регистрируется до этапа 6 (заглушка тратила бы
-    tool-итерации на гарантированный NotImplementedError)."""
+def test_sandbox_tool_not_in_registry(tmp_path: Path) -> None:
+    """Инструмента песочницы нет ни в реестре, ни в пакете.
+
+    Заглушка удалена в этапе 8 (прогон — только через `sandbox_node`).
+    Проверка ДВОЙНАЯ: состав реестра И отсутствие модуля `app/tools/shell.py`,
+    иначе возврат файла без регистрации прошёл бы незамеченным.
+    """
     registry = build_default_registry(tmp_path)
     names = {spec.name for spec in registry.specs()}
-    assert "run_in_sandbox" not in names
+    assert names == {"read_file", "list_files", "write_file"}
+    tools_dir = Path(__file__).parents[1] / "app" / "tools"
+    assert not (tools_dir / "shell.py").exists(), "модуль-заглушка вернулся в пакет"
 
 
 @pytest.mark.parametrize(

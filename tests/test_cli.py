@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from langchain_core.messages import AIMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph.state import CompiledStateGraph
@@ -32,6 +33,7 @@ from app.agents.manager import ManagerAgent
 from app.agents.worker import WorkerAgent
 from app.cli import _build_parser, _has_not_found, main
 from app.graph.builder import build_graph, run_config
+from app.graph.checkpointer import make_sqlite_checkpointer
 from app.graph.resume import pending_review
 from app.sandbox.protocol import SandboxResult
 from app.storage import connect, get_run, init_schema
@@ -81,7 +83,7 @@ class _FakeFactory:
         self.manager_model: ScriptedChatModel | None = None
         self.worker_model: ScriptedChatModel | None = None
         self.compiled: CompiledStateGraph[Any, Any, Any, Any] | None = None
-        self.saver = InMemorySaver()
+        self.saver: BaseCheckpointSaver[Any] = InMemorySaver()
 
     def _manager(self) -> ScriptedChatModel:
         # Модель менеджера: создаётся при ПЕРВОМ вызове и больше не меняется.
@@ -617,3 +619,635 @@ def test_all_subcommands_accept_db_and_json() -> None:
     assert parser.parse_args(["list", "--db", "x.db", "--json"]).json is True
     assert parser.parse_args(["show", "r", "--db", "x.db", "--json"]).json is True
     assert parser.parse_args(["resume", "r", "--db", "x.db", "--json"]).json is True
+
+
+# ---------------------------------------------------------------------------
+# prune (ЭТАП 8): удаление старых прогонов и их чекпоинтов
+# ---------------------------------------------------------------------------
+
+
+class _SqliteFactory(_FakeFactory):
+    """Фабрика с НАСТОЯЩИМ SqliteSaver на том же файле, что и журнал.
+
+    Нужна для prune: удаление прогона обязано уносить и его чекпоинты, а
+    проверять это можно только когда чекпоинты реально лежат в SQLite.
+    """
+
+    def __call__(
+        self, settings: config.Settings, *, db_path: Path, human_review: bool
+    ) -> tuple[CompiledStateGraph[Any, Any, Any, Any], BaseCheckpointSaver[Any]]:
+        import app.cli as cli_module
+
+        self.calls.append({"db_path": db_path, "human_review": human_review})
+        saver = make_sqlite_checkpointer(cli_module._open_db(db_path))
+        registry = build_default_registry(settings.WORK_DIR)
+        compiled = build_graph(
+            manager=ManagerAgent(self._manager()),
+            worker=WorkerAgent(self._worker(), registry.all()),
+            registry=registry,
+            runner=FakeSandboxRunner(
+                result=SandboxResult(ok=True, exit_code=0, stdout="hi\n", stderr="")
+            ),
+            work_dir=settings.WORK_DIR,
+            human_review_enabled=human_review,
+            final_manager_review=settings.FINAL_MANAGER_REVIEW,
+            max_revisions=settings.MAX_REVISIONS,
+            max_tool_iterations=settings.MAX_TOOL_ITERATIONS,
+            sandbox_timeout_seconds=int(settings.SANDBOX_TIMEOUT_SECONDS),
+            checkpointer=saver,
+        )
+        self.saver = saver
+        self.compiled = compiled
+        return compiled, saver
+
+
+def _checkpoint_rows(db: Path, run_id: str) -> int:
+    """Сколько записей чекпоинтера принадлежит ``thread_id`` (= run_id).
+
+    Считаем по ФАКТИЧЕСКИМ таблицам SqliteSaver (проверено sqlite_master:
+    ``checkpoints`` и ``writes``, ключ — ``thread_id``): у самого
+    ``SqliteSaver`` нет метода ``get_state`` (он у скомпилированного графа).
+    """
+    conn = connect(db)
+    init_schema(conn)
+    try:
+        total = 0
+        for table in ("checkpoints", "writes"):
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM {table} WHERE thread_id = ?", (run_id,)
+            ).fetchone()
+            total += int(row[0])
+        return total
+    finally:
+        conn.close()
+
+
+def _three_done(db: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Три успешных прогона подряд (порядок вставки = порядок updated_at).
+
+    Фабрика — НОВАЯ на каждый прогон: сценарий модели конечен (план + 3
+    verdict'а), и общая фабрика отдала бы второму прогону verdict вместо
+    плана — это проверяет отдельный тест про resume, а здесь не нужно.
+    """
+    ids = ["r-old", "r-mid", "r-new"]
+    for run_id in ids:
+        _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+        assert _run(db, "--task", "t", "--thread-id", run_id) == 0
+    return ids
+
+
+def test_prune_keep_more_than_runs_deletes_nothing(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """keep больше числа прогонов -> 0 удалений, журнал не тронут."""
+    ids = _three_done(db, monkeypatch)
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "5", "--db", str(db)]) == 0
+
+    out = capsys.readouterr().out
+    assert "0" in out
+    assert all(_record(db, run_id) is not None for run_id in ids)
+
+
+def test_prune_keep_one_deletes_all_but_freshest(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """keep=1 -> удалены все, кроме самого свежего."""
+    ids = _three_done(db, monkeypatch)
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--db", str(db)]) == 0
+
+    assert _record(db, "r-new") is not None
+    assert _record(db, "r-old") is None
+    assert _record(db, "r-mid") is None
+    # В журнале остался ровно один прогон (читаем отдельным соединением).
+    from app.storage import list_runs as _list_runs
+
+    conn = connect(db)
+    init_schema(conn)
+    try:
+        assert [row.run_id for row in _list_runs(conn)] == ["r-new"]
+    finally:
+        conn.close()
+    assert len(ids) == 3
+
+
+def test_prune_dry_run_changes_nothing(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--dry-run: и журнал, и чекпоинты остаются на месте."""
+    # Своя фабрика на каждый прогон: сценарий модели конечен.
+    for run_id in ("r-old", "r-new"):
+        _install(monkeypatch, _SqliteFactory(plan=NORMAL_PLAN))
+        assert _run(db, "--task", "t", "--thread-id", run_id) == 0
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--dry-run", "--db", str(db)]) == 0
+
+    out = capsys.readouterr().out
+    assert "r-old" in out
+    assert _record(db, "r-old") is not None, "dry-run не удаляет журнал"
+    assert _checkpoint_rows(db, "r-old") > 0, "dry-run не удаляет чекпоинты"
+
+
+def test_prune_removes_checkpoints_and_keeps_fresh_run(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """После prune: у удалённого прогона нет ни строки, ни чекпоинта; свежий жив.
+
+    Это главная проверка ПОРЯДКА: сначала чекпоинты, потом строка журнала.
+    Обратный порядок оставил бы сирот — записи `checkpoints`/`writes` с
+    thread_id уже несуществующего прогона.
+    """
+    for run_id in ("r-old", "r-new"):
+        _install(monkeypatch, _SqliteFactory(plan=NORMAL_PLAN))
+        assert _run(db, "--task", "t", "--thread-id", run_id) == 0
+    assert _checkpoint_rows(db, "r-old") > 0
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--db", str(db)]) == 0
+
+    assert _record(db, "r-old") is None
+    assert _checkpoint_rows(db, "r-old") == 0, "у удалённого прогона остались чекпоинты"
+    assert _record(db, "r-new") is not None
+    assert _checkpoint_rows(db, "r-new") > 0, "чекпоинт оставшегося прогона пропал"
+
+
+def test_prune_skips_awaiting_review(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """awaiting_review-прогон НЕ удаляется: человек ещё не принял решение."""
+    # Старый ждущий прогон + два свежих завершённых.
+    _install(monkeypatch, _FakeFactory(plan=PAID_PLAN))
+    assert _run(db, "--task", "t", "--thread-id", "r-wait", "--human-review") == 4
+    for run_id in ("r-a", "r-b"):
+        _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+        assert _run(db, "--task", "t", "--thread-id", run_id) == 0
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--db", str(db)]) == 0
+
+    out = capsys.readouterr().out
+    assert _record(db, "r-wait") is not None, "прогон в awaiting_review удалять нельзя"
+    assert _record(db, "r-a") is None
+    assert _record(db, "r-b") is not None
+    assert "пропущено" in out and "r-wait" in out
+
+
+def test_prune_invalid_keep_returns_three(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """keep <= 0 -> код 3, журнал не меняется."""
+    _three_done(db, monkeypatch)
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "0", "--db", str(db)]) == 3
+    assert _record(db, "r-old") is not None
+    assert main(["prune", "--keep", "-1", "--db", str(db)]) == 3
+    assert _record(db, "r-old") is not None
+
+
+# ---------------------------------------------------------------------------
+# Код 5: исключение из invoke (ЭТАП 8)
+# ---------------------------------------------------------------------------
+
+
+class _RaisingGraph:
+    """Обёртка над собранным графом: ``invoke`` бросает заданное исключение.
+
+    Всё остальное делегируется настоящему графу (``get_state`` нужен для
+    ``pending_review``), поэтому обёртка не ломает остальную логику CLI.
+    """
+
+    def __init__(self, compiled: CompiledStateGraph[Any, Any, Any, Any], exc: BaseException):
+        self._compiled = compiled
+        self._exc = exc
+
+    def invoke(self, *_args: Any, **_kwargs: Any) -> Any:
+        raise self._exc
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._compiled, name)
+
+
+def _install_raising(
+    monkeypatch: pytest.MonkeyPatch, factory: _FakeFactory, exc: BaseException
+) -> None:
+    real_build = factory.__call__
+
+    def build_and_raise(*args: Any, **kwargs: Any) -> Any:
+        compiled, saver = real_build(*args, **kwargs)
+        return _RaisingGraph(compiled, exc), saver
+
+    monkeypatch.setattr("app.cli._build_compiled", build_and_raise)
+
+
+def test_run_invoke_exception_returns_five_without_traceback(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """GraphRecursionError -> код 5, status needs_manual_review, БЕЗ трейсбека."""
+    from langgraph.errors import GraphRecursionError
+
+    factory = _FakeFactory(plan=NORMAL_PLAN)
+    _install_raising(monkeypatch, factory, GraphRecursionError("recursion limit reached"))
+
+    code = _run(db, "--task", "t", "--thread-id", "r-rec")
+
+    out = capsys.readouterr().out
+    assert code == 5
+    assert "GraphRecursionError" in out
+    assert "Traceback" not in out, "CLI не должен печатать трейсбек"
+    record = _record(db, "r-rec")
+    assert record is not None
+    assert record.status == "needs_manual_review"
+    assert any("GraphRecursionError" in str(err) for err in record.errors)
+
+
+def test_run_runtime_error_returns_five(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Любое иное исключение -> тот же код 5 и запись в журнале."""
+    factory = _FakeFactory(plan=NORMAL_PLAN)
+    _install_raising(monkeypatch, factory, RuntimeError("boom in node"))
+
+    code = _run(db, "--task", "t", "--thread-id", "r-rt")
+
+    out = capsys.readouterr().out
+    assert code == 5
+    assert "RuntimeError" in out and "boom in node" in out
+    assert "Traceback" not in out
+    record = _record(db, "r-rt")
+    assert record is not None
+    assert record.status == "needs_manual_review"
+    assert record.errors == ["RuntimeError: boom in node"]
+
+
+def test_resume_invoke_exception_returns_five(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Исключение в resume -> код 5, прогон помечен needs_manual_review."""
+    from langgraph.errors import GraphRecursionError
+
+    factory = _paused_run(db, monkeypatch, "r-res-rec")
+    capsys.readouterr()
+    _install_raising(monkeypatch, factory, GraphRecursionError("recursion limit reached"))
+
+    code = main(["resume", "r-res-rec", "--approve", "--db", str(db)])
+
+    out = capsys.readouterr().out
+    assert code == 5
+    assert "GraphRecursionError" in out
+    assert "Traceback" not in out
+    record = _record(db, "r-res-rec")
+    assert record is not None
+    assert record.status == "needs_manual_review"
+    assert any("GraphRecursionError" in str(err) for err in record.errors)
+
+
+# ---------------------------------------------------------------------------
+# doctor (ЭТАП 8): проверка окружения + ЖИВОЙ мини-вызов ОБЕИХ моделей
+# ---------------------------------------------------------------------------
+
+
+class _FakeChat:
+    """Минимальный «чат»: bind(...).invoke(...) -> ответ с content."""
+
+    def __init__(self, *, reply: str | None = None, exc: BaseException | None = None) -> None:
+        self.reply = reply
+        self.exc = exc
+        self.prompts: list[str] = []
+        self.bind_calls: list[dict[str, Any]] = []
+
+    def bind(self, **kwargs: Any) -> _FakeChat:
+        self.bind_calls.append(kwargs)
+        return self
+
+    def invoke(self, prompt: str) -> Any:
+        self.prompts.append(prompt)
+        if self.exc is not None:
+            raise self.exc
+        return AIMessage(content=self.reply or "")
+
+
+def _doctor_env(monkeypatch: pytest.MonkeyPatch, model: _FakeChat) -> list[str]:
+    """Подменяет build_chat_model в CLI; возвращает список ролей."""
+    roles: list[str] = []
+
+    def fake_build(settings: config.Settings, role: str) -> _FakeChat:
+        roles.append(role)
+        return model
+
+    monkeypatch.setattr("app.cli.build_chat_model", fake_build)
+    return roles
+
+
+def test_doctor_without_key_returns_three_and_never_calls_models(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Нет ключа -> код 3, строка FAIL, модели НЕ дёргаются."""
+    model = _FakeChat(reply="ok")
+    roles = _doctor_env(monkeypatch, model)
+
+    code = main(["doctor"])
+
+    out = capsys.readouterr().out
+    assert code == 3
+    assert "PLUSVIBE_API_KEY" in out and "НЕ задан" in out
+    assert roles == [], "без ключа живые вызовы не делаются"
+    assert model.prompts == []
+
+
+def test_doctor_success_returns_zero_and_lists_models(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Обе модели ответили -> код 0, ключ НЕ печатается (только «задан»)."""
+    monkeypatch.setenv("PLUSVIBE_API_KEY", "secret-key-value")
+    config.reset_settings_cache()
+    model = _FakeChat(reply="ok")
+    roles = _doctor_env(monkeypatch, model)
+
+    code = main(["doctor"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert roles == ["manager", "worker"]
+    assert "secret-key-value" not in out, "значение ключа печатать нельзя"
+    assert "задан" in out
+    assert "manager: OK" in out and "worker: OK" in out
+    assert model.bind_calls and all(call["max_tokens"] > 0 for call in model.bind_calls)
+    assert model.prompts == ["reply with the single word: ok", "reply with the single word: ok"]
+
+
+def test_doctor_model_404_prints_v1_hint_and_returns_five(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """404 от прокси -> FAIL по модели, подсказка про /v1, код 5."""
+    monkeypatch.setenv("PLUSVIBE_API_KEY", "secret-key-value")
+    config.reset_settings_cache()
+    model = _FakeChat(exc=RuntimeError("Error code: 404 - NotFound"))
+    _doctor_env(monkeypatch, model)
+
+    code = main(["doctor"])
+
+    out = capsys.readouterr().out
+    assert code == 5
+    assert "manager: FAIL" in out
+    assert "суффикс /v1" in out
+    assert "secret-key-value" not in out
+
+
+def test_prune_json_output(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``prune --json``: ``runs`` — сколько прогонов удалено; ``threads`` убран.
+
+    Почему убран: прогон = один thread_id, поэтому ``threads`` ВСЕГДА был
+    равен ``runs`` — второе поле ничего не добавляло, но читалось как «число
+    строк чекпоинтера». Строки доказываются отдельно — через БД.
+    """
+    for run_id in ("r-old", "r-new"):
+        _install(monkeypatch, _SqliteFactory(plan=NORMAL_PLAN))
+        assert _run(db, "--task", "t", "--thread-id", run_id) == 0
+    old_rows = _checkpoint_rows(db, "r-old")
+    assert old_rows > 1, "строк чекпоинтов больше, чем тредов (1): доказываем именно СТРОКИ"
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--db", str(db), "--json"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["runs"] == 1
+    assert payload["dry_run"] is False
+    assert payload["protected"] == []
+    # Поля, вводившие в заблуждение, отсутствуют: ни threads, ни checkpoints.
+    assert "threads" not in payload
+    assert "checkpoints" not in payload
+    # Главное доказательство удаления — САМА БД: у r-old было много СТРОК
+    # чекпоинтера (> 1, проверено выше), после prune — ни одной; строки
+    # журнала тоже нет, а у r-new чекпоинт жив.
+    assert _checkpoint_rows(db, "r-old") == 0, f"было {old_rows} строк, должно стать 0"
+    assert _record(db, "r-old") is None
+    assert _checkpoint_rows(db, "r-new") > 0
+
+
+def test_prune_json_dry_run(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``prune --dry-run --json``: ``runs`` — сколько прогонов БУДЕТ затронуто
+    (0 читалось бы как «удалять нечего»); в БД без изменений."""
+    _three_done(db, monkeypatch)
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--dry-run", "--db", str(db), "--json"]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True
+    assert payload["runs"] == 2
+    assert "threads" not in payload
+    assert _record(db, "r-old") is not None
+
+
+def test_resume_without_key_returns_three(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """resume без ключа -> код 3 и сообщение (граф не собирается)."""
+    _paused_run(db, monkeypatch, "r-rnokey")
+    capsys.readouterr()
+
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise MissingApiKeyError("PLUSVIBE_API_KEY is empty")
+
+    monkeypatch.setattr("app.cli._build_compiled", boom)
+
+    code = main(["resume", "r-rnokey", "--approve", "--db", str(db)])
+
+    assert code == 3
+    assert "PLUSVIBE_API_KEY" in capsys.readouterr().out
+
+
+def test_resume_without_checkpoint_pause_returns_three(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Запись есть, а паузы в чекпоинте нет -> код 3 с понятным сообщением."""
+    _paused_run(db, monkeypatch, "r-nopause")
+    capsys.readouterr()
+    # Свежая фабрика: состояние чекпоинтера для этого thread_id не построено.
+    _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+
+    code = main(["resume", "r-nopause", "--approve", "--db", str(db)])
+
+    out = capsys.readouterr().out
+    assert code == 3
+    assert "не стоит на паузе" in out
+
+
+def test_run_summary_truncates_long_error_list(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Больше ``_ERRORS_HEAD`` ошибок -> печатается хвост «errors total»."""
+    from app.cli import _print_run_summary
+
+    errors = [f"e{n}" for n in range(7)]
+    _print_run_summary({"status": "needs_manual_review", "errors": errors})
+
+    out = capsys.readouterr().out
+    assert "errors total: 7" in out
+    assert "error: e4" in out and "error: e5" not in out
+
+
+def test_report_invoke_failure_creates_missing_journal_row(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Падение ДО первого save_run: строка журнала создаётся минимально."""
+    from app.cli import _report_invoke_failure
+
+    conn = connect(db)
+    init_schema(conn)
+    try:
+        code = _report_invoke_failure(conn, "r-early", "задача", RuntimeError("early boom"))
+    finally:
+        conn.close()
+    capsys.readouterr()
+
+    assert code == 5
+    record = _record(db, "r-early")
+    assert record is not None
+    assert record.status == "needs_manual_review"
+    assert record.errors == ["RuntimeError: early boom"]
+    assert record.task_description == "задача"
+
+
+def test_doctor_json_output(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``doctor --json``: base_url/api_key_set/models, ключ не печатается."""
+    monkeypatch.setenv("PLUSVIBE_API_KEY", "secret-key-value")
+    config.reset_settings_cache()
+    model = _FakeChat(reply="ok")
+    _doctor_env(monkeypatch, model)
+
+    code = main(["doctor", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["api_key_set"] is True
+    assert payload["models"]["manager"]["ok"] is True
+    assert payload["models"]["worker"]["ok"] is True
+    assert "secret-key-value" not in json.dumps(payload)
+
+
+def test_doctor_factory_missing_key_reports_fail_returns_five(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """MissingApiKeyError из фабрики -> модель FAIL с сообщением про ключ, код 5."""
+    monkeypatch.setenv("PLUSVIBE_API_KEY", "secret-key-value")
+    config.reset_settings_cache()
+
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise MissingApiKeyError("PLUSVIBE_API_KEY is empty")
+
+    monkeypatch.setattr("app.cli.build_chat_model", boom)
+
+    code = main(["doctor"])
+
+    out = capsys.readouterr().out
+    assert code == 5
+    assert "PLUSVIBE_API_KEY не задан" in out
+
+
+def test_resume_that_pauses_again_returns_four(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Если после resume прогон снова на паузе -> код 4 (ветка EXIT_PAUSED)."""
+    _paused_run(db, monkeypatch, "r-again")
+    capsys.readouterr()
+    # Пауза «после resume»: подменяем ТОЛЬКО чтение паузы, сам граф настоящий.
+    monkeypatch.setattr("app.cli.pending_review", lambda *_a, **_k: True)
+
+    code = main(["resume", "r-again", "--approve", "--db", str(db)])
+
+    out = capsys.readouterr().out
+    assert code == 4
+    assert "снова ждёт решения" in out
+
+
+def test_doctor_without_key_json_returns_three(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """``doctor --json`` без ключа -> код 3 и валидный JSON с api_key_set=false."""
+    model = _FakeChat(reply="ok")
+    _doctor_env(monkeypatch, model)
+
+    code = main(["doctor", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 3
+    assert payload["api_key_set"] is False
+    assert payload["models"] == {}
+    assert model.prompts == []
+
+
+def test_prune_deletes_checkpoints_before_journal_row(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ПОРЯДОК: к моменту удаления строки журнала чекпоинтов уже нет.
+
+    Проверка идёт изнутри ``delete_run``: если поменять порядок (сначала
+    журнал, потом чекпоинты), на момент вызова чекпоинты ещё лежат в БД и
+    тест падает — то есть сироты ловятся ДО того, как их увидит человек.
+    """
+    for run_id in ("r-old", "r-new"):
+        _install(monkeypatch, _SqliteFactory(plan=NORMAL_PLAN))
+        assert _run(db, "--task", "t", "--thread-id", run_id) == 0
+    capsys.readouterr()
+
+    # Берём имя из app.storage (публичный API), а не из app.cli: у cli
+    # `__all__ = ["main"]`, и прямое обращение mypy считает неявным экспортом.
+    from app.storage import delete_run as real_delete
+
+    order: list[tuple[str, int]] = []
+
+    def spy_delete(conn: Any, run_id: str) -> None:
+        order.append((run_id, _checkpoint_rows(db, run_id)))
+        real_delete(conn, run_id)
+
+    monkeypatch.setattr("app.cli.delete_run", spy_delete)
+
+    assert main(["prune", "--keep", "1", "--db", str(db)]) == 0
+
+    assert order == [("r-old", 0)], "чекпоинты обязаны удаляться ДО строки журнала"
+
+
+def test_prune_is_idempotent_and_second_run_deletes_nothing(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Повторный prune --keep 1 -> 0 к удалению, без ошибок.
+
+    prune НЕ атомарен (delete_thread коммитит сам), поэтому сбой посередине
+    оставит часть прогонов удалённой. Повторный запуск должен быть безопасен:
+    он видит только оставшиеся прогоны и просто доводит дело до конца.
+    """
+    for run_id in ("r-old", "r-mid", "r-new"):
+        _install(monkeypatch, _SqliteFactory(plan=NORMAL_PLAN))
+        assert _run(db, "--task", "t", "--thread-id", run_id) == 0
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--db", str(db)]) == 0
+    first_out = capsys.readouterr().out
+    assert "удалено прогонов: 2" in first_out
+
+    # Второй прогон: удалять нечего, код 0, никаких исключений.
+    assert main(["prune", "--keep", "1", "--db", str(db)]) == 0
+    second_out = capsys.readouterr().out
+    assert "удалено прогонов: 0" in second_out
+
+    # Третий (--json) для машиночитаемого подтверждения: runs == 0.
+    assert main(["prune", "--keep", "1", "--db", str(db), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["runs"] == 0
+    assert payload["protected"] == []
+
+    # Свежий прогон на месте вместе с чекпоинтами.
+    assert _record(db, "r-new") is not None
+    assert _checkpoint_rows(db, "r-new") > 0

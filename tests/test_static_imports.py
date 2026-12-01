@@ -5,7 +5,7 @@
 приходят снаружи как ``Sequence[BaseTool]``). Оба берут текстовые утилиты из
 общего ``app.agents._text``.
 
-Этап 3 (инструменты и policy): ``fs.py`` / ``shell.py`` / ``registry.py``
+Этап 3 (инструменты и policy): ``fs.py`` / ``registry.py``
 не тянут ``app.agents`` / ``app.graph``; ``policy/risk.py`` — также
 ``app.tools`` (policy — чистая функция от action_type/risk_class).
 
@@ -102,13 +102,12 @@ POLICY_DIR = Path(__file__).parents[1] / "app" / "policy"
     ("directory", "filename", "banned"),
     [
         (TOOLS_DIR, "fs.py", ("app.agents", "app.graph")),
-        (TOOLS_DIR, "shell.py", ("app.agents", "app.graph")),
         (TOOLS_DIR, "registry.py", ("app.agents", "app.graph")),
         (POLICY_DIR, "risk.py", ("app.agents", "app.tools", "app.graph")),
     ],
 )
 def test_stage3_imports_are_clean(directory: Path, filename: str, banned: tuple[str, ...]) -> None:
-    """fs/shell/registry не импортируют app.agents/app.graph;
+    """fs/registry не импортируют app.agents/app.graph;
     policy/risk.py — app.agents/app.tools/app.graph (полные пути, как в
     этапе 2: сегмент 'tools' ловит только 'app.tools', не langchain_core.tools)."""
     names = _imported_names(directory / filename)

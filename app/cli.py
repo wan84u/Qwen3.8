@@ -1,9 +1,9 @@
-"""CLI проекта (ЭТАП 7): ``plusvibe`` / ``python -m app``.
+"""CLI проекта (ЭТАПЫ 7 и 8): ``plusvibe`` / ``python -m app``.
 
-Четыре подкоманды: ``run``, ``list``, ``show``, ``resume``. Это ЕДИНСТВЕННОЕ
-место, читающее ``config.get_settings()``: граф-модули и ``app.storage``
-настройки не импортируют (они получают их аргументами), поэтому CLI и
-собирает всё воедино.
+Шесть подкоманд: ``run``, ``list``, ``show``, ``resume``, ``prune``, ``doctor``.
+Это ЕДИНСТВЕННОЕ место, читающее ``config.get_settings()``: граф-модули и
+``app.storage`` настройки не импортируют (они получают их аргументами),
+поэтому CLI и собирает всё воедино.
 
 КОДЫ ВОЗВРАТА (зафиксированы тестами и README):
   0 — ``done``;
@@ -11,9 +11,18 @@
   2 — ``rejected``;
   3 — ошибка конфигурации/инфраструктуры ДО старта (нет ключа, прогон не в
       состоянии ``awaiting_review``, битая запись журнала, неверная
-      комбинация флагов ``resume``, повторный ``run`` с занятым ``run_id``);
+      комбинация флагов ``resume``, повторный ``run`` с занятым ``run_id``,
+      неверный ``--keep`` у ``prune``);
   4 — пауза: прогон остановлен перед ``human_review_node`` и ждёт
-      ``plusvibe resume <run_id> --approve``.
+      ``plusvibe resume <run_id> --approve``;
+  5 — внутренняя ошибка ВЫПОЛНЕНИЯ: ``compiled.invoke`` бросил исключение
+      (в т.ч. ``GraphRecursionError``); прогон помечается в журнале как
+      ``needs_manual_review`` с текстом ошибки.
+
+ТРИ ГРАНИЦЫ БЕЗ СЕТИ: ``run``/``resume`` не ловят ``KeyboardInterrupt`` и
+``SystemExit`` (это не ошибки прогона), а ловят всё остальное (``Exception``)
+и печатают ОДНУ строку без трейсбека — трейсбек в CLI выглядит как падение
+инструмента, а не как результат прогона.
 
 ПОЧЕМУ ``_build_compiled`` ОТДЕЛЬНАЯ ФУНКЦИЯ: это единственная точка сборки
 графа, и тесты подменяют её (``monkeypatch``) графом на фейках — без сети,
@@ -49,7 +58,18 @@ from app.graph.checkpointer import make_sqlite_checkpointer
 from app.graph.resume import pending_review, resume, submit_decision
 from app.sandbox.runner import make_runner
 from app.state import RunState, initial_state
-from app.storage import RunRecord, connect, get_run, init_schema, list_runs, save_run
+from app.storage import (
+    RunRecord,
+    connect,
+    delete_run,
+    get_run,
+    init_schema,
+    list_old_run_ids,
+    list_protected_run_ids,
+    list_runs,
+    mark_failed,
+    save_run,
+)
 from app.tools.defaults import build_default_registry
 
 __all__ = ["main"]
@@ -60,6 +80,7 @@ EXIT_NEEDS_REVIEW = 1
 EXIT_REJECTED = 2
 EXIT_CONFIG_ERROR = 3
 EXIT_PAUSED = 4
+EXIT_INTERNAL_ERROR = 5
 
 #: Статус, в котором прогон ждёт решения человека.
 AWAITING_REVIEW = "awaiting_review"
@@ -269,6 +290,28 @@ def _run_id_taken(db_path: Path, run_id: str) -> bool:
     return get_run(_open_db(db_path), run_id) is not None
 
 
+def _report_invoke_failure(
+    conn: sqlite3.Connection, run_id: str, task: str, exc: BaseException
+) -> int:
+    """Упавший ``invoke``: ОДНА строка без трейсбека + запись в журнале.
+
+    Трейсбек печатать НЕЛЬЗЯ: он выглядит как падение инструмента, а не как
+    результат прогона, и не попадает в журнал (человек читает ``show``).
+    Если записи ещё нет (упало раньше первого ``save_run``) — создаём
+    минимальную: ``needs_manual_review`` + текст ошибки в ``errors``.
+    """
+    message = f"{type(exc).__name__}: {exc}"
+    print(f"ошибка выполнения прогона {run_id}: {message}")
+    if get_run(conn, run_id) is None:
+        minimal = initial_state(task, human_review_enabled=False, run_id=run_id)
+        minimal["status"] = "needs_manual_review"
+        minimal["errors"] = [message]
+        save_run(conn, minimal)
+    else:
+        mark_failed(conn, run_id, message)
+    return EXIT_INTERNAL_ERROR
+
+
 def _cmd_run(args: argparse.Namespace, settings: config.Settings) -> int:
     db_path = Path(args.db)
     human_review = settings.HUMAN_REVIEW_ENABLED if args.human_review is None else args.human_review
@@ -304,7 +347,12 @@ def _cmd_run(args: argparse.Namespace, settings: config.Settings) -> int:
     graph_config = run_config(
         settings.MAX_REVISIONS, settings.MAX_TOOL_ITERATIONS, str(state["run_id"])
     )
-    final_state = cast(RunState, compiled.invoke(state, graph_config))
+    try:
+        final_state = cast(RunState, compiled.invoke(state, graph_config))
+    except Exception as exc:  # noqa: BLE001 - CLI: любая ошибка выполнения = код 5
+        # В т.ч. GraphRecursionError: без этой ветки прогон оставался бы в
+        # журнале в статусе planning и выглядел бы «живым».
+        return _report_invoke_failure(conn, str(state["run_id"]), args.task, exc)
     save_run(conn, final_state)
 
     paused = pending_review(compiled, graph_config)
@@ -450,7 +498,11 @@ def _cmd_resume(args: argparse.Namespace, settings: config.Settings) -> int:
         return EXIT_CONFIG_ERROR
 
     submit_decision(compiled, graph_config, approved=approved, feedback=feedback)
-    final_state = resume(compiled, graph_config)
+    try:
+        final_state = resume(compiled, graph_config)
+    except Exception as exc:  # noqa: BLE001 - CLI: любая ошибка выполнения = код 5
+        task = record.task_description
+        return _report_invoke_failure(conn, args.run_id, task, exc)
     save_run(conn, final_state)
 
     paused = pending_review(compiled, graph_config)
@@ -470,6 +522,129 @@ def _cmd_resume(args: argparse.Namespace, settings: config.Settings) -> int:
 
 
 # ---------------------------------------------------------------------------
+# prune
+# ---------------------------------------------------------------------------
+
+
+def _cmd_prune(args: argparse.Namespace, _settings: config.Settings) -> int:
+    if args.keep < 1:
+        print("--keep должен быть >= 1 (сколько свежих прогонов оставить)")
+        return EXIT_CONFIG_ERROR
+    conn = _open_db(Path(args.db))
+    old = list_old_run_ids(conn, args.keep)
+    protected = list_protected_run_ids(conn, args.keep)
+    # ``threads`` — сколько прогонов реально обработано (один thread_id на
+    # прогон). В JSON поля НЕТ: оно ТОЖДЕСТВЕННО ``runs`` (threads нарастает
+    # ровно один раз на каждый run_id), а такое поле только вводит в
+    # заблуждение — его легко прочитать как число строк чекпоинтера.
+    threads = 0
+    if not args.dry_run and old:
+        saver = make_sqlite_checkpointer(conn)
+        for run_id in old:
+            # delete_thread КОММИТИТ САМ (SqliteSaver.cursor(transaction=True)
+            # -> conn.commit() в finally), поэтому общей транзакции на все
+            # прогоны нет; порядок «чекпоинты, затем журнал» гарантирует
+            # отсутствие сирот лишь до момента удаления строки журнала.
+            saver.delete_thread(run_id)
+            threads += 1
+            delete_run(conn, run_id)
+            conn.commit()
+    if args.json:
+        _print_json(
+            {
+                "dry_run": bool(args.dry_run),
+                "runs": len(old),
+                "protected": protected,
+            }
+        )
+    else:
+        if args.dry_run:
+            print(f"прогонов к удалению: {len(old)}")
+        else:
+            print(f"удалено прогонов: {len(old)}, чекпоинтов-тредов: {threads}")
+        for run_id in old:
+            print(f"  {run_id}")
+        if protected:
+            print(f"пропущено (status={AWAITING_REVIEW}, человек ещё не решил): {len(protected)}")
+            for run_id in protected:
+                print(f"  {run_id}")
+    return EXIT_DONE
+
+
+# ---------------------------------------------------------------------------
+# doctor
+# ---------------------------------------------------------------------------
+
+#: Минимальный prompt живой проверки: одна команда, один короткий ответ.
+_DOCTOR_PROMPT = "reply with the single word: ok"
+#: Потолок ответа доктора. Через bind: сам build_chat_model max_tokens не задаёт
+#: (и llm.py менять нельзя — этап 8 только читает).
+_DOCTOR_MAX_TOKENS = 8
+
+
+def _probe_model(settings: config.Settings, role: str) -> tuple[bool, str]:
+    """Живой мини-вызов одной модели: (успех, текст/ошибка БЕЗ ключа)."""
+    try:
+        model = build_chat_model(settings, role)  # type: ignore[arg-type]
+        reply = model.bind(max_tokens=_DOCTOR_MAX_TOKENS).invoke(_DOCTOR_PROMPT)
+    except MissingApiKeyError:
+        return False, "PLUSVIBE_API_KEY не задан"
+    except Exception as exc:  # noqa: BLE001 - doctor: любой сбой = FAIL строкой
+        return False, f"{type(exc).__name__}: {exc}"
+    text = str(getattr(reply, "content", reply)).strip()
+    return True, text[:_TASK_PREVIEW]
+
+
+def _cmd_doctor(args: argparse.Namespace, settings: config.Settings) -> int:
+    """Проверка окружения: ключ, BASE_URL, модели и живой мини-вызов ОБЕИХ.
+
+    Ключ НЕ печатается никогда — только «задан/не задан». Живой вызов делается
+    напрямую через ``build_chat_model`` (без графа и песочницы): doctor ценен
+    именно тем, что отделяет прокси/ключ от логики графа.
+    """
+    key_set = bool(settings.PLUSVIBE_API_KEY.get_secret_value())
+    # --json отдаёт ТОЛЬКО JSON (машиночитаемый вывод не должен мешаться с
+    # человеческими строками) — поэтому все print ниже под условием.
+    if not args.json:
+        print(f"BASE_URL: {settings.BASE_URL}")
+        print(f"MANAGER_MODEL: {settings.MANAGER_MODEL}")
+        print(f"WORKER_MODEL: {settings.WORKER_MODEL}")
+        print(f"PLUSVIBE_API_KEY: {'задан' if key_set else 'НЕ задан'}")
+    if not key_set:
+        if args.json:
+            _print_json(
+                {
+                    "base_url": settings.BASE_URL,
+                    "api_key_set": False,
+                    "models": {},
+                }
+            )
+        else:
+            print("FAIL: задайте PLUSVIBE_API_KEY в окружении или в .env")
+        return EXIT_CONFIG_ERROR
+
+    results: dict[str, dict[str, Any]] = {}
+    ok_all = True
+    for role in ("manager", "worker"):
+        ok, detail = _probe_model(settings, role)
+        results[role] = {"ok": ok, "detail": detail}
+        if not args.json:
+            print(f"{role}: {'OK' if ok else 'FAIL'} -> {detail}")
+        if not ok:
+            ok_all = False
+            if not args.json and any(marker in detail for marker in _NOT_FOUND_MARKERS):
+                print(_V1_HINT)
+
+    if args.json:
+        _print_json({"base_url": settings.BASE_URL, "api_key_set": True, "models": results})
+    if not ok_all:
+        return EXIT_INTERNAL_ERROR
+    if not args.json:
+        print("все проверки пройдены")
+    return EXIT_DONE
+
+
+# ---------------------------------------------------------------------------
 # argparse
 # ---------------------------------------------------------------------------
 
@@ -480,7 +655,7 @@ def _default_db() -> str:
 
 
 def _build_parser() -> argparse.ArgumentParser:
-    """Парсер аргументов: четыре подкоманды, у каждой ``--db`` и ``--json``."""
+    """Парсер аргументов: шесть подкоманд (db/json — где они осмысленны)."""
     parser = argparse.ArgumentParser(prog="plusvibe", description="PlusVibe: прогоны графа.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -520,6 +695,26 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     resume_parser.add_argument("--json", action="store_true", help="машиночитаемый вывод")
 
+    prune_parser = subparsers.add_parser("prune", help="удалить старые прогоны и их чекпоинты")
+    prune_parser.add_argument(
+        "--keep", type=int, required=True, help="сколько самых свежих прогонов оставить (>= 1)"
+    )
+    prune_parser.add_argument(
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="только показать, что было бы удалено",
+    )
+    prune_parser.add_argument(
+        "--db", default=None, help="путь к SQLite (по умолчанию RUNS_DB_PATH)"
+    )
+    prune_parser.add_argument("--json", action="store_true", help="машиночитаемый вывод")
+
+    doctor_parser = subparsers.add_parser(
+        "doctor", help="проверка окружения и живого доступа к API"
+    )
+    doctor_parser.add_argument("--json", action="store_true", help="машиночитаемый вывод")
+
     return parser
 
 
@@ -538,6 +733,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "list": _cmd_list,
         "show": _cmd_show,
         "resume": _cmd_resume,
+        "prune": _cmd_prune,
+        "doctor": _cmd_doctor,
     }
     try:
         return handlers[str(args.command)](args, settings)
