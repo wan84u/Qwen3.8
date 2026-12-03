@@ -408,13 +408,18 @@ SANDBOX_TEST_IMAGE=python:3.12-slim pytest -m docker -rs
 
 - `/work` смонтирован `ro`: скрипт может писать только в `tmpfs` `/tmp`
   (docker-тесты `workdir_read_only` / `tmpfs_writable` это фиксируют).
+  СЛЕДСТВИЕ (решение принято): песочница ПРОВЕРЯЕТ скрипт, а не производит
+  артефакты — файлы результата создаются ДО запуска инструментом
+  `write_file`. Скрипт, который пытается создать файл рядом с собой,
+  получит `[Errno 30] Read-only file system` и ненулевой код возврата: это
+  ожидаемое поведение, а не баг изоляции. Обходы через CWD/`tempfile`
+  в скрипте тоже не годятся: `final_review` справедливо считает такой ход
+  подменой критерия приёмки («exit 0» без записи в нужное место).
 - Транспортные сбои docker-py (`requests.exceptions.ConnectionError` из
   `container.create`/`logs`/`remove`) не превращаются в
   `SandboxUnavailableError`: узел графа ловит любое исключение и переводит
   прогон в `needs_manual_review` (fail closed держится, но контракт «любая
   ошибка docker -> SandboxUnavailableError» не буквальный).
-- `entrypoint` с хвостовыми пробелами проходит валидацию и даёт «файл не
-  найден» уже в контейнере.
 - Автоочистки чекпоинтов нет: `runs.db` растёт (~1,2 МБ на прогон), уборка —
   вручную через `prune --keep N` (прогоны в `awaiting_review` не удаляются).
 - `prune` НЕ атомарен: `SqliteSaver.delete_thread` коммитит сам, поэтому общей
@@ -426,7 +431,11 @@ SANDBOX_TEST_IMAGE=python:3.12-slim pytest -m docker -rs
 - На Linux/CI фикстура `no_real_network` блокирует unix-сокет docker, поэтому
   живой Docker-прогон делается только локально (`pytest -m docker`).
 - Живой вызов API с реальным ключом и проверка 404 -> подсказка про `/v1`
-  остаются за пользователем (`python -m app doctor`).
+  остаются за пользователем (`python -m app doctor`). `doctor` считает успехом
+  ТОЛЬКО непустой `content`: при пустом ответе он печатает `finish_reason`
+  и наличие `reasoning_content` и возвращает код 5 (причина —
+  reasoning-модели тратят бюджет на `reasoning_content`, при малом
+  `max_tokens` content пуст; `_DOCTOR_MAX_TOKENS = 256`).
 - `requirements.lock.txt` пересобран в этапе 7 (stage 7) и закоммичен вместе с
   ним; регенерируется командой `pip freeze` при смене зависимостей.
 
