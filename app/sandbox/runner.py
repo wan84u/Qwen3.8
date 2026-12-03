@@ -116,6 +116,11 @@ class DockerRunner:
         """
         if not work_dir.is_absolute() or not work_dir.is_dir():
             raise ValueError("work_dir must be an absolute existing directory")
+        # ХВОСТОВЫЕ/ЛИДИРУЮЩИЕ ПРОБЕЛЫ срезаем ДО валидации и до command:
+        # "main.py " проходило проверки (не пустое, не абсолютное), а в
+        # контейнере давало «файл не найден» — то есть отказ уже после
+        # старта, вместо ValueError на входе.
+        entrypoint = entrypoint.strip()
         entrypoint_parts = entrypoint.replace("\\", "/").split("/")
         is_absolute = (
             entrypoint.startswith(("/", "\\"))
@@ -123,7 +128,7 @@ class DockerRunner:
             or PureWindowsPath(entrypoint).is_absolute()
         )
         if (
-            not entrypoint.strip()
+            not entrypoint
             or entrypoint.lstrip().startswith("-")
             or is_absolute
             or ":" in entrypoint

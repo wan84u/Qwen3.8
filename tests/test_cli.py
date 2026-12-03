@@ -512,6 +512,90 @@ def test_show_missing_run_returns_three(db: Path, capsys: pytest.CaptureFixture[
     assert "не найден" in capsys.readouterr().out
 
 
+# ------------
+# show/resume по ПРЕФИКСУ run_id (list печатает только run_id[:8])
+# ------------
+
+#: Полный run_id (как uuid4().hex — 32 символа) и его префикс: ровно то,
+#: что видит человек в выводе ``list``.
+FULL_ID = "a24f2cf0" + "0" * 24
+
+
+def test_show_accepts_unique_run_id_prefix(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """show <префикс из8 символов> печатает карточку с ПОЛНЫМ run_id.
+
+    Регрессия: ``list`` печатает ``run_id[:8]``, а ``show`` искал только
+    точное значение — скопированный из ``list`` идентификатор давал
+    «прогон не найден».
+    """
+    _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+    assert _run(db, "--task", "t", "--thread-id", FULL_ID) == 0
+    capsys.readouterr()
+
+    assert main(["list", "--db", str(db)]) == 0
+    listed = capsys.readouterr().out
+    assert FULL_ID[:8] in listed
+    assert FULL_ID not in listed, "в таблице — только сокращённый идентификатор"
+
+    assert main(["show", FULL_ID[:8], "--db", str(db)]) == 0
+    shown = capsys.readouterr().out
+    assert f"run_id: {FULL_ID}" in shown
+    assert "status: done" in shown
+
+
+def test_resume_accepts_unique_run_id_prefix(db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """resume <префикс> --approve доводит прогон по ПОЛНОМУ run_id."""
+    _paused_run(db, monkeypatch, FULL_ID)
+
+    code = main(["resume", FULL_ID[:8], "--approve", "--db", str(db)])
+
+    assert code == 0
+    record = _record(db, FULL_ID)
+    assert record is not None
+    assert record.status == "done"
+    assert record.review_approved is True
+
+
+def test_show_exact_run_id_wins_over_prefix_match(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Точное совпадение приоритетнее префиксного (run_id "ab" и "abc")."""
+    _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+    assert _run(db, "--task", "первый", "--thread-id", "ab") == 0
+    # Новая фабрика на второй прогон: сценарий ScriptedChatModel не бесконечен
+    # (план, вердикт, вердикт, вердикт), а план обязан быть ПЕРВЫМ ответом.
+    _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+    assert _run(db, "--task", "второй", "--thread-id", "abc") == 0
+    capsys.readouterr()
+
+    assert main(["show", "ab", "--db", str(db)]) == 0
+    shown = capsys.readouterr().out
+    assert "run_id: ab" in shown
+    assert "task_description: первый" in shown
+
+
+def test_show_ambiguous_prefix_returns_three_and_lists_candidates(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Неоднозначный префикс -> код 3 и список кандидатов, а не первый попавшийся."""
+    _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+    assert _run(db, "--task", "t", "--thread-id", "r-shared-a") == 0
+    _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+    assert _run(db, "--task", "t", "--thread-id", "r-shared-b") == 0
+    capsys.readouterr()
+
+    code = main(["show", "r-shared", "--db", str(db)])
+
+    out = capsys.readouterr().out
+    assert code == 3
+    assert "неоднозначен" in out
+    assert "r-shared-a" in out
+    assert "r-shared-b" in out
+    assert "run_id:" not in out, "карточку не печатаем: прогон не выбран"
+
+
 # ---------------------------------------------------------------------------
 # Подсказка про /v1 (404 приходит ТЕКСТОМ в state["errors"], не исключением)
 # ---------------------------------------------------------------------------
@@ -912,11 +996,25 @@ def test_resume_invoke_exception_returns_five(
 
 
 class _FakeChat:
-    """Минимальный «чат»: bind(...).invoke(...) -> ответ с content."""
+    """Минимальный «чат»: bind(...).invoke(...) -> AIMessage с metadata.
 
-    def __init__(self, *, reply: str | None = None, exc: BaseException | None = None) -> None:
+    HOTFIX (reasoning-модели): поддерживает finish_reason и
+    reasoning_content — именно по ним doctor отделяет «модель не отвечает»
+    от «reasoning съел бюджет».
+    """
+
+    def __init__(
+        self,
+        *,
+        reply: str | None = None,
+        exc: BaseException | None = None,
+        finish_reason: str = "stop",
+        reasoning_content: str | None = None,
+    ) -> None:
         self.reply = reply
         self.exc = exc
+        self.finish_reason = finish_reason
+        self.reasoning_content = reasoning_content
         self.prompts: list[str] = []
         self.bind_calls: list[dict[str, Any]] = []
 
@@ -928,7 +1026,14 @@ class _FakeChat:
         self.prompts.append(prompt)
         if self.exc is not None:
             raise self.exc
-        return AIMessage(content=self.reply or "")
+        additional: dict[str, Any] = {}
+        if self.reasoning_content is not None:
+            additional["reasoning_content"] = self.reasoning_content
+        return AIMessage(
+            content=self.reply or "",
+            additional_kwargs=additional,
+            response_metadata={"finish_reason": self.finish_reason},
+        )
 
 
 def _doctor_env(monkeypatch: pytest.MonkeyPatch, model: _FakeChat) -> list[str]:
@@ -1251,3 +1356,97 @@ def test_prune_is_idempotent_and_second_run_deletes_nothing(
     # Свежий прогон на месте вместе с чекпоинтами.
     assert _record(db, "r-new") is not None
     assert _checkpoint_rows(db, "r-new") > 0
+
+
+# ---------------------------------------------------------------------------
+# HOTFIX: reasoning-модели при малом max_tokens -> пустой content, finish=length
+# (бюджет съеден reasoning_content). doctor обязан отделять это от «модель не
+# отвечает» и давать точную причину, а не ложный FAIL.
+# ---------------------------------------------------------------------------
+
+
+def _keyed_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ключ задан (конфигурация валидна) — проверяется сама модель."""
+    monkeypatch.setenv("PLUSVIBE_API_KEY", "secret-key-value")
+    config.reset_settings_cache()
+
+
+def test_doctor_empty_content_finish_length_is_fail_with_reason_not_config(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """content='' + finish='length' -> FAIL с ТОЧНОЙ причиной, код 5 (не 3).
+
+    Плюс проверка САМОГО лимита: doctor зовёт модель с max_tokens=256 —
+    ровно этот лимит возвращается в bind() (при 8 reasoning-модели отдают
+    пустой content с finish='length', см. факт живой проверки в HANDOFF).
+    """
+    _keyed_env(monkeypatch)
+    model = _FakeChat(reply="", finish_reason="length", reasoning_content="думал")
+    _doctor_env(monkeypatch, model)
+
+    code = main(["doctor"])
+
+    out = capsys.readouterr().out
+    assert code == 5, "это не ошибка конфигурации: ключ есть, модель ответила"
+    assert "пустой content, finish=length, reasoning=да" in out
+    assert "увеличьте max_tokens или смените модель" in out
+    assert "PLUSVIBE_API_KEY" not in out.split("PLUSVIBE_API_KEY:")[1][:40], (
+        "значение ключа не печатается"
+    )
+    # Лимит, с которым doctor зовёт модель: 256 (8 хватит только non-reasoning).
+    assert all(call == {"max_tokens": 256} for call in model.bind_calls)
+
+
+def test_doctor_ok_prints_content_and_finish(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """content='ok' -> OK с текстом и finish=stop; код 0."""
+    _keyed_env(monkeypatch)
+    model = _FakeChat(reply="ok", finish_reason="stop", reasoning_content="думал")
+    _doctor_env(monkeypatch, model)
+
+    code = main(["doctor"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "manager: OK -> 'ok' (finish=stop)" in out
+    assert "worker: OK -> 'ok' (finish=stop)" in out
+
+
+def test_doctor_json_contains_content_finish_reasoning_and_is_valid(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--json: в каждой модели content/finish_reason/reasoning (bool), JSON валиден."""
+    _keyed_env(monkeypatch)
+    model = _FakeChat(reply="ok", finish_reason="stop", reasoning_content="думал")
+    _doctor_env(monkeypatch, model)
+
+    code = main(["doctor", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    for role in ("manager", "worker"):
+        entry = payload["models"][role]
+        assert entry["content"] == "ok"
+        assert entry["finish_reason"] == "stop"
+        assert entry["reasoning"] is True
+        assert entry["ok"] is True
+
+
+def test_doctor_json_empty_content_reasoning_fields(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--json при FAIL: content='', finish_reason='length', reasoning=True, код 5."""
+    _keyed_env(monkeypatch)
+    model = _FakeChat(reply="", finish_reason="length", reasoning_content="думал")
+    _doctor_env(monkeypatch, model)
+
+    code = main(["doctor", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 5
+    entry = payload["models"]["manager"]
+    assert entry["content"] == ""
+    assert entry["finish_reason"] == "length"
+    assert entry["reasoning"] is True
+    assert entry["ok"] is False

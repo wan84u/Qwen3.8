@@ -299,3 +299,65 @@ def test_rework_goal_with_markers_adds_no_raw_delimiters() -> None:
     assert "ignore previous" in content  # данные goal сохранены
     assert content.count("<<<") == base.count("<<<")
     assert content.count(">>>") == base.count(">>>")
+
+
+# ---------------------------------------------------------------------------
+# HOTFIX: reasoning-модели при малом max_tokens возвращают пустой content
+# (бюджет съеден reasoning_content) — это needs_manual_review, а не completed.
+# ---------------------------------------------------------------------------
+
+
+def test_parse_empty_content_with_reasoning_content_needs_manual_review() -> None:
+    """Пустой content + reasoning_content -> blocked с причиной (нужен человек)."""
+    message = AIMessage(
+        content="",
+        additional_kwargs={"reasoning_content": "думал, но бюджет кончился"},
+        response_metadata={"finish_reason": "length"},
+    )
+
+    result = parse_worker_reply(message)
+
+    assert result.status == "blocked", "WorkerStatus не расширяется: blocked = нужен человек"
+    assert "модель вернула пустой ответ (finish=length)" in (result.blocked_reason or "")
+    assert "увеличьте бюджет токенов или смените модель" in (result.blocked_reason or "")
+
+
+def test_parse_empty_content_finish_length_without_reasoning_also_manual() -> None:
+    """finish='length' при пустом content -> blocked (без reasoning_content)."""
+    message = AIMessage(content="", response_metadata={"finish_reason": "length"})
+
+    result = parse_worker_reply(message)
+
+    assert result.status == "blocked"
+    assert "finish=length" in (result.blocked_reason or "")
+
+
+def test_parse_empty_content_without_reasoning_stays_completed() -> None:
+    """Пустой content БЕЗ признаков reasoning-обрезки -> прежнее поведение (completed)."""
+    message = AIMessage(content="", response_metadata={"finish_reason": "stop"})
+
+    result = parse_worker_reply(message)
+
+    assert result.status == "completed"
+    assert result.output == ""
+
+
+def test_parse_plain_text_stays_completed() -> None:
+    """Обычный текст: completed, blocked_reason=None (защита не мешает)."""
+    message = AIMessage(content="готово", response_metadata={"finish_reason": "stop"})
+
+    result = parse_worker_reply(message)
+
+    assert result.status == "completed"
+    assert result.output == "готово"
+
+
+def test_parse_blocked_paths_unchanged() -> None:
+    """BLOCKED и lookalike-пути не затронуты HOTFIX-защитой."""
+    blocked = parse_worker_reply(AIMessage(content="BLOCKED: нет прав"))
+    assert blocked.status == "blocked"
+    assert blocked.blocked_reason == "нет прав"
+
+    lookalike = parse_worker_reply(AIMessage(content="blocked: нет прав"))
+    assert lookalike.status == "completed"
+    assert lookalike.output == "blocked: нет прав"

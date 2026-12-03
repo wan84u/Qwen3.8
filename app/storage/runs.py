@@ -35,6 +35,7 @@ __all__ = [
     "PROTECTED_STATUSES",
     "RunRecord",
     "delete_run",
+    "find_run_ids",
     "get_run",
     "list_old_run_ids",
     "list_protected_run_ids",
@@ -243,6 +244,42 @@ def list_runs(conn: sqlite3.Connection, limit: int = 20) -> list[RunRecord]:
 #: Статусы, прогоны в которых удалять НЕЛЬЗЯ: человек ещё не принял решение
 #: (prune обязан их пропускать, а не стирать вместе с чекпоинтами).
 PROTECTED_STATUSES: tuple[str, ...] = ("awaiting_review",)
+
+
+def _like_pattern(prefix: str) -> str:
+    """Префикс -> шаблон ``LIKE`` (``%``, ``_`` и сам ``\\`` экранируются).
+
+    Экранируем ОБРАТНЫЙ СЛЕШ ПЕРВЫМ: иначе добавленные позже ``\\%`` и ``\\_``
+    снова попали бы под экранирование.
+    """
+    escaped = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return escaped + "%"
+
+
+def find_run_ids(conn: sqlite3.Connection, prefix: str, limit: int = 10) -> list[str]:
+    """``run_id`` журнала, начинающиеся с ``prefix`` (точное совпадение — первым).
+
+    Нужно CLI: ``list`` печатает СОКРАЩЁННЫЙ ``run_id`` (8 символов — полный
+    хеш делает строку таблицы нечитаемой), и человек копирует в ``show`` /
+    ``resume`` именно префикс. Раньше это давало «прогон не найден» при том,
+    что ``list`` его показывал.
+
+    ``LIKE`` в SQLite для ASCII РЕГИСТРОНЕЗАВИСИМ (``case_sensitive_like`` по
+    умолчанию off): ``ABC`` и ``abc`` — один префикс. Порядок «точное
+    совпадение первым» оставляет приоритет за настоящим ``run_id``, а
+    неоднозначность разбирает вызывающий (см. ``app.cli._lookup_run``).
+
+    Пустой префикс и ``limit <= 0`` -> ``[]``: пустой префикс не должен
+    превращаться в «весь журнал».
+    """
+    if not prefix or limit <= 0:
+        return []
+    rows = conn.execute(
+        "SELECT run_id FROM runs WHERE run_id LIKE ? ESCAPE '\\' "
+        "ORDER BY (run_id = ?) DESC, run_id LIMIT ?",
+        (_like_pattern(prefix), prefix, int(limit)),
+    ).fetchall()
+    return [str(row["run_id"]) for row in rows]
 
 
 def _rows_by_age(conn: sqlite3.Connection, keep: int) -> list[sqlite3.Row]:

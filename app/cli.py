@@ -43,6 +43,7 @@ import sqlite3
 import sys
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -50,6 +51,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph.state import CompiledStateGraph
 
 import config
+from app.agents._text import content_to_text
 from app.agents.llm import MissingApiKeyError, build_chat_model
 from app.agents.manager import ManagerAgent
 from app.agents.worker import WorkerAgent
@@ -62,6 +64,7 @@ from app.storage import (
     RunRecord,
     connect,
     delete_run,
+    find_run_ids,
     get_run,
     init_schema,
     list_old_run_ids,
@@ -393,11 +396,44 @@ def _cmd_list(args: argparse.Namespace, _settings: config.Settings) -> int:
     return EXIT_DONE
 
 
+def _lookup_run(conn: sqlite3.Connection, raw: str) -> tuple[RunRecord | None, list[str]]:
+    """Запись журнала по ПОЛНОМУ ``run_id`` или по УНИКАЛЬНОМУ префиксу.
+
+    ``list`` печатает ``run_id[:8]`` (полный 32-символьный хеш делает строку
+    таблицы нечитаемой), и человек копирует в ``show``/``resume`` именно
+    префикс — раньше такой вызов отвечал «прогон не найден» при том, что
+    ``list`` его показывал.
+
+    Возвращает ``(record, candidates)``:
+    * найдено (точное совпадение ВСЕГДА приоритетнее префиксов) ->
+      ``(record, [resolved_run_id])``;
+    * префикс неоднозначен -> ``(None, [кандидаты])`` — решает вызывающий;
+    * ничего не найдено -> ``(None, [])``.
+    """
+    record = get_run(conn, raw)
+    if record is not None:
+        return record, [raw]
+    matches = find_run_ids(conn, raw)
+    if len(matches) == 1:
+        return get_run(conn, matches[0]), matches
+    return None, matches
+
+
+def _report_unresolved(raw: str, candidates: list[str]) -> None:
+    """Строка для человека: «не найден» либо список неоднозначных кандидатов."""
+    if len(candidates) > 1:
+        print(f"префикс {raw} неоднозначен, подходит прогонов: {len(candidates)}")
+        for run_id in candidates:
+            print(f"  {run_id}")
+        return
+    print(f"прогон {raw} не найден")
+
+
 def _cmd_show(args: argparse.Namespace, _settings: config.Settings) -> int:
     conn = _open_db(Path(args.db))
-    record = get_run(conn, args.run_id)
+    record, candidates = _lookup_run(conn, args.run_id)
     if record is None:
-        print(f"прогон {args.run_id} не найден")
+        _report_unresolved(args.run_id, candidates)
         return EXIT_CONFIG_ERROR
     if args.json:
         _print_json(_record_as_dict(record))
@@ -472,13 +508,15 @@ def _cmd_resume(args: argparse.Namespace, settings: config.Settings) -> int:
     approved, feedback = decision
     db_path = Path(args.db)
     conn = _open_db(db_path)
-    record = get_run(conn, args.run_id)
+    record, candidates = _lookup_run(conn, args.run_id)
     if record is None:
-        print(f"прогон {args.run_id} не найден")
+        _report_unresolved(args.run_id, candidates)
         return EXIT_CONFIG_ERROR
+    # Дальше всё идёт по ПОЛНОМУ run_id: префикс был только вводом человека.
+    run_id = record.run_id
     if record.status != AWAITING_REVIEW:
         print(
-            f"прогон {args.run_id} не ждёт решения: status={record.status} "
+            f"прогон {run_id} не ждёт решения: status={record.status} "
             f"(resume возможен только для {AWAITING_REVIEW})"
         )
         return EXIT_CONFIG_ERROR
@@ -492,9 +530,9 @@ def _cmd_resume(args: argparse.Namespace, settings: config.Settings) -> int:
         print("PLUSVIBE_API_KEY не задан")
         return EXIT_CONFIG_ERROR
 
-    graph_config = run_config(settings.MAX_REVISIONS, settings.MAX_TOOL_ITERATIONS, args.run_id)
+    graph_config = run_config(settings.MAX_REVISIONS, settings.MAX_TOOL_ITERATIONS, run_id)
     if not pending_review(compiled, graph_config):
-        print(f"прогон {args.run_id} не стоит на паузе (состояние чекпоинтера не найдено)")
+        print(f"прогон {run_id} не стоит на паузе (состояние чекпоинтера не найдено)")
         return EXIT_CONFIG_ERROR
 
     submit_decision(compiled, graph_config, approved=approved, feedback=feedback)
@@ -502,19 +540,17 @@ def _cmd_resume(args: argparse.Namespace, settings: config.Settings) -> int:
         final_state = resume(compiled, graph_config)
     except Exception as exc:  # noqa: BLE001 - CLI: любая ошибка выполнения = код 5
         task = record.task_description
-        return _report_invoke_failure(conn, args.run_id, task, exc)
+        return _report_invoke_failure(conn, run_id, task, exc)
     save_run(conn, final_state)
 
     paused = pending_review(compiled, graph_config)
     _print_outcome(
         json_output=bool(args.json),
         conn=conn,
-        run_id=args.run_id,
+        run_id=run_id,
         state=final_state,
         paused=paused,
-        resume_hint=(
-            f"пауза: прогон снова ждёт решения -> plusvibe resume {args.run_id} --approve"
-        ),
+        resume_hint=(f"пауза: прогон снова ждёт решения -> plusvibe resume {run_id} --approve"),
     )
     if paused:
         return EXIT_PAUSED
@@ -578,21 +614,78 @@ def _cmd_prune(args: argparse.Namespace, _settings: config.Settings) -> int:
 #: Минимальный prompt живой проверки: одна команда, один короткий ответ.
 _DOCTOR_PROMPT = "reply with the single word: ok"
 #: Потолок ответа доктора. Через bind: сам build_chat_model max_tokens не задаёт
-#: (и llm.py менять нельзя — этап 8 только читает).
-_DOCTOR_MAX_TOKENS = 8
+#: (и llm.py менять нельзя — hotfix только читает). ДОЛЖЕН быть заметно больше
+#: 16: reasoning-модели тратят бюджет на reasoning_content, при малом лимите
+#: content пустой и finish_reason='length' — нельзя отличить от «модель не отвечает»
+#: (факт живой проверки, HANDOFF «Живая проверка API (факт)»).
+_DOCTOR_MAX_TOKENS = 256
+
+#: Точная причина пустого content (собирается в _probe_model).
+_EMPTY_CONTENT_HINT = "увеличьте max_tokens или смените модель"
 
 
-def _probe_model(settings: config.Settings, role: str) -> tuple[bool, str]:
-    """Живой мини-вызов одной модели: (успех, текст/ошибка БЕЗ ключа)."""
+@dataclass(frozen=True)
+class _ProbeResult:
+    """Итог живого мини-вызова одной модели (БЕЗ сырых секретов).
+
+    ``ok`` — ответ получен И content непустой после strip. ``error_text`` —
+    строка для человека (тип исключения или точная причина пустого content);
+    значение ключа API сюда не попадает никогда.
+    """
+
+    ok: bool
+    content: str = ""
+    finish_reason: str = ""
+    has_reasoning: bool = False
+    error_text: str = ""
+
+    @property
+    def detail(self) -> str:
+        """Однострочный вывод для человека (успех или точная причина FAIL)."""
+        if self.ok:
+            return f"{self.content[:_TASK_PREVIEW]!r} (finish={self.finish_reason})"
+        return self.error_text
+
+
+def _probe_model(settings: config.Settings, role: str) -> _ProbeResult:
+    """Живой мини-вызов одной модели: полный результат с полями.
+
+    УСПЕХ — только «ответ получен И content непустой». Ответ получен, но
+    content пуст (reasoning съел бюджет при малом max_tokens) — это FAIL
+    с ТОЧНОЙ причиной (finish_reason, был ли reasoning) и подсказкой, а
+    не «модель не отвечает».
+    """
     try:
         model = build_chat_model(settings, role)  # type: ignore[arg-type]
         reply = model.bind(max_tokens=_DOCTOR_MAX_TOKENS).invoke(_DOCTOR_PROMPT)
     except MissingApiKeyError:
-        return False, "PLUSVIBE_API_KEY не задан"
+        return _ProbeResult(ok=False, error_text="PLUSVIBE_API_KEY не задан")
     except Exception as exc:  # noqa: BLE001 - doctor: любой сбой = FAIL строкой
-        return False, f"{type(exc).__name__}: {exc}"
-    text = str(getattr(reply, "content", reply)).strip()
-    return True, text[:_TASK_PREVIEW]
+        return _ProbeResult(ok=False, error_text=f"{type(exc).__name__}: {exc}")
+
+    content = content_to_text(getattr(reply, "content", "")).strip()
+    if content:
+        kwargs = getattr(reply, "response_metadata", {}) or {}
+        return _ProbeResult(
+            ok=True,
+            content=content[:_TASK_PREVIEW],
+            finish_reason=str(kwargs.get("finish_reason") or ""),
+            has_reasoning=bool(getattr(reply, "additional_kwargs", {}).get("reasoning_content")),
+        )
+    # Пустой content: отделяем «reasoning съел бюджет» от «модель не отвечает».
+    kwargs = getattr(reply, "response_metadata", {}) or {}
+    finish = str(kwargs.get("finish_reason") or "")
+    has_reasoning = bool(getattr(reply, "additional_kwargs", {}).get("reasoning_content"))
+    return _ProbeResult(
+        ok=False,
+        content="",
+        finish_reason=finish,
+        has_reasoning=has_reasoning,
+        error_text=(
+            f"пустой content, finish={finish or '?'}, reasoning={'да' if has_reasoning else 'нет'}"
+            f" — {_EMPTY_CONTENT_HINT}"
+        ),
+    )
 
 
 def _cmd_doctor(args: argparse.Namespace, settings: config.Settings) -> int:
@@ -626,13 +719,19 @@ def _cmd_doctor(args: argparse.Namespace, settings: config.Settings) -> int:
     results: dict[str, dict[str, Any]] = {}
     ok_all = True
     for role in ("manager", "worker"):
-        ok, detail = _probe_model(settings, role)
-        results[role] = {"ok": ok, "detail": detail}
+        probe = _probe_model(settings, role)
+        results[role] = {
+            "ok": probe.ok,
+            "content": probe.content,
+            "finish_reason": probe.finish_reason,
+            "reasoning": probe.has_reasoning,
+            "detail": probe.detail,
+        }
         if not args.json:
-            print(f"{role}: {'OK' if ok else 'FAIL'} -> {detail}")
-        if not ok:
+            print(f"{role}: {'OK' if probe.ok else 'FAIL'} -> {probe.detail}")
+        if not probe.ok:
             ok_all = False
-            if not args.json and any(marker in detail for marker in _NOT_FOUND_MARKERS):
+            if not args.json and any(marker in probe.error_text for marker in _NOT_FOUND_MARKERS):
                 print(_V1_HINT)
 
     if args.json:

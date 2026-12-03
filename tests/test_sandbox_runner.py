@@ -237,6 +237,8 @@ def test_missing_work_dir_is_rejected_before_docker_connect(
         "",
         "   ",
         "-i",
+        # Пробелы вокруг не спасают «-i»: strip до проверки.
+        "   -i   ",
         # Абсолютные пути в любой нотации: posix, windows-диск, UNC, ведущий "\".
         "/etc/passwd",
         "C:/x.py",
@@ -261,6 +263,17 @@ def test_relative_entrypoint_is_allowed(monkeypatch: pytest.MonkeyPatch, tmp_pat
     client, _container_mock = _mocks(monkeypatch)
     _runner().run(work_dir=tmp_path, entrypoint="sub/x.py", timeout_seconds=7)
     client.containers.create.assert_called_once()
+
+
+def test_entrypoint_surrounding_spaces_are_stripped(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """«main.py » раньше проходило валидацию и давало «файл не найден» уже в контейнере."""
+    client, _container_mock = _mocks(monkeypatch)
+
+    _runner().run(work_dir=tmp_path, entrypoint="  main.py  ", timeout_seconds=7)
+
+    assert client.containers.create.call_args.kwargs["command"] == ["python", "main.py"]
 
 
 # ---------------------------------------------------------------------------

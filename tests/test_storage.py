@@ -33,6 +33,7 @@ from app.storage import (
     RunRecord,
     connect,
     delete_run,
+    find_run_ids,
     get_run,
     init_schema,
     list_old_run_ids,
@@ -323,6 +324,51 @@ def test_list_runs_respects_limit(tmp_path: Path) -> None:
 
     assert len(list_runs(conn, limit=2)) == 2
     assert len(list_runs(conn, limit=10)) == 4
+
+
+# ------------
+# find_run_ids: поиск по префиксу (list печатает run_id[:8])
+# ------------
+
+
+def test_find_run_ids_matches_prefix_and_puts_exact_first(tmp_path: Path) -> None:
+    """Префикс находит прогоны; точное совпадение идёт первым."""
+    conn = _conn(tmp_path)
+    for run_id in ("a24f2cf0aaa", "a24f2cf0bbb", "другой"):
+        save_run(conn, _state(run_id=run_id))
+
+    assert find_run_ids(conn, "a24f2cf0") == ["a24f2cf0aaa", "a24f2cf0bbb"]
+    # Полное значение (оно же префикс) — единственное совпадение.
+    assert find_run_ids(conn, "a24f2cf0bbb") == ["a24f2cf0bbb"]
+
+
+def test_find_run_ids_escapes_like_wildcards(tmp_path: Path) -> None:
+    """``%`` и ``_`` в префиксе — ЛИТЕРАЛЫ, а не шаблон LIKE."""
+    conn = _conn(tmp_path)
+    for run_id in ("a%b", "axb", "a_b", "a-b"):
+        save_run(conn, _state(run_id=run_id))
+
+    # Без экранирования "a%" совпало бы со ВСЕМИ прогонами на "a".
+    assert find_run_ids(conn, "a%") == ["a%b"]
+    assert find_run_ids(conn, "a_") == ["a_b"]
+
+
+def test_find_run_ids_empty_prefix_and_zero_limit_return_empty(tmp_path: Path) -> None:
+    """Пустой префикс не означает «весь журнал»; limit <= 0 -> [] (как list_runs)."""
+    conn = _conn(tmp_path)
+    save_run(conn, _state())
+
+    assert find_run_ids(conn, "") == []
+    assert find_run_ids(conn, "run", limit=0) == []
+    assert find_run_ids(conn, "нет-такого") == []
+
+
+def test_find_run_ids_is_ascii_case_insensitive(tmp_path: Path) -> None:
+    """LIKE в SQLite регистронезависим для ASCII -> префикс можно набрать в любом регистре."""
+    conn = _conn(tmp_path)
+    save_run(conn, _state(run_id="ABCDEF-1"))
+
+    assert find_run_ids(conn, "abc") == ["ABCDEF-1"]
 
 
 # ---------------------------------------------------------------------------

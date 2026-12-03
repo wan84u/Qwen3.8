@@ -94,6 +94,13 @@ def parse_worker_reply(ai_message: AIMessage) -> WorkerResult:
       status=completed, output=текст, blocked_reason=None. Обнаружить
       lookalike-регистр для предупреждения — :func:`has_blocked_lookalike`
       (warning ставит узел этапа 4; parse_worker_reply warnings не возвращает).
+    * ПУСТОЙ ответ с признаками обрезки reasoning-модели -> status=blocked
+      с точной причиной (HOTFIX): reasoning-модели при малом max_tokens
+      отдают пустой content и finish_reason='length' (бюджет съеден
+      reasoning_content). ``WorkerStatus`` = Literal["completed", "blocked"]
+      (state.py не расширяется), поэтому сигнал «нужен человек» — blocked;
+      молча превращать это в completed с пустым worker_output нельзя
+      (человек увидит «задача выполнена» без работы).
     * ``artifacts`` всегда пустые: артефакты собирает узел (этап 4) по факту
       изменений в рабочей директории, а не по словам модели.
 
@@ -110,6 +117,25 @@ def parse_worker_reply(ai_message: AIMessage) -> WorkerResult:
     if stripped.startswith("BLOCKED:"):
         reason = stripped.removeprefix("BLOCKED:").strip() or "не указана причина"
         return WorkerResult(status="blocked", output=text, blocked_reason=reason)
+    if not stripped:
+        # Предсказуемый отказ reasoning-модели: content пуст, но есть
+        # reasoning_content или finish_reason='length' (бюджет съеден) —
+        # это не «модель молчит», а конкретная ситуация, требующая человека.
+        meta = getattr(ai_message, "response_metadata", {}) or {}
+        finish = str(meta.get("finish_reason") or "")
+        has_reasoning = bool(getattr(ai_message, "additional_kwargs", {}).get("reasoning_content"))
+        if has_reasoning or finish == "length":
+            # WorkerStatus = Literal["completed", "blocked"] (state.py не
+            # расширяется): единственный сигнал «нужен человек» у Рабочего —
+            # blocked. Статус прогона поставит узел (route по blocked_reason).
+            return WorkerResult(
+                status="blocked",
+                output=text,
+                blocked_reason=(
+                    "модель вернула пустой ответ (finish=length): "
+                    "увеличьте бюджет токенов или смените модель"
+                ),
+            )
     return WorkerResult(status="completed", output=text)
 
 
