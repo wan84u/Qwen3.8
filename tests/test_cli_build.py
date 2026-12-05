@@ -126,6 +126,8 @@ def test_build_compiled_wires_settings_and_real_checkpointer(
     # 4) Чекпоинтер — НАСТОЯЩИЙ SqliteSaver на tmp_path (не InMemorySaver).
     assert isinstance(checkpointer, SqliteSaver)
     assert graph_kwargs["checkpointer"] is checkpointer
+    # SANDBOX_ENABLED пробрасывается в граф (дефолт — True).
+    assert graph_kwargs["sandbox_enabled"] is True
     assert db.is_file()
     # Журнал и таблицы чекпоинтера — в ОДНОМ файле (одно соединение на файл).
     side = connect(db)

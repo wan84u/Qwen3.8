@@ -41,9 +41,10 @@ copy .env.example .env                          # Windows (cp — Linux/macOS)
 ## Быстрый старт
 
 ```bash
-python -m app doctor                              # 1) окружение + обе модели
-python -m app run --task "напиши скрипт hello.py" # 2) прогон (код 0/1/2/4)
-python -m app resume <run_id> --approve           # 3) если была пауза (код 4)
+python -m app doctor         # 1) окружение + обе модели
+python -m app models         # 2) какие ID доступны ключу
+python -m app run --task "напиши скрипт hello.py" # 3) прогон (код 0/1/2/4)
+python -m app resume <run_id> --approve           # 4) если была пауза
 python -m app show <run_id>                       # карточка прогона
 python -m app prune --keep 20                     # уборка старых прогонов
 ```
@@ -61,6 +62,11 @@ python -m app doctor
 Коды возврата: `0` — обе модели ответили; `3` — нет ключа/неверная
 конфигурация; `5` — модель не ответила (в т.ч. 404 от прокси — тогда печатается
 подсказка про суффикс `/v1` в `BASE_URL`).
+
+Пустой `content` успехом НЕ считается: печатаются `finish_reason` и признак
+`reasoning_content`, код 5. При 502/«Модель недоступна» печатается подсказка
+`список доступных ID: python -m app models (GET /models)` — этот код говорит
+не о ключе и не о нашем коде, а об ID, которого у ключа нет.
 
 ## Этапы
 
@@ -186,8 +192,13 @@ graph TD;
 
 - `recursion_limit` задаётся ЯВНО: `builder.recursion_limit_for(max_revisions,
   max_tool_iterations)` = `2 * (1 + max_revisions) * (2 * max_tool_iterations + 6)`
-  (для 3 и 8 → **176**); дефолт langgraph 10007 при ошибке маршрутизации
-  означал бы тысячи вызовов LLM. Готовый конфиг — `builder.run_config(...)`.
+  (для дефолтов 3 и 4 → **112**; для 3 и 8 → 176 — прежний дефолт tool-итераций);
+  дефолт langgraph 10007 при ошибке маршрутизации означал бы тысячи вызовов LLM.
+  Готовый конфиг — `builder.run_config(...)`.
+- `SANDBOX_ENABLED=false` НЕ удаляет узел песочницы из графа (иначе разошлись
+  бы `routes.TRANSITIONS`, mermaid в README и `path_map`): `route_after_static`
+  при этом ведёт в `finalize_node`, а `finalize_node` НЕ даёт статус `done` —
+  «не запускали» ≠ «проверено» (status `needs_manual_review` + warning).
 - Пауза (`interrupt_before`) ставится ТОЛЬКО при `human_review_enabled=True`
   и требует checkpointer: без него `build_graph` бросает `ValueError`
   (langgraph игнорирует `interrupt_before` без checkpointer молча).
@@ -231,11 +242,22 @@ python -m app resume <run_id> --approve         # одобрить и продо
 python -m app resume <run_id> --feedback "..."  # правки -> доработка
 python -m app resume <run_id> --reject          # отклонить
 python -m app prune --keep 10                   # оставить 10 свежих прогонов
-python -m app doctor                            # проверка окружения
+python -m app doctor              # проверка окружения
+python -m app models              # ID, доступные моему ключу
+python -m app models --grep claude              # фильтр по подстроке
 ```
 
-У всех подкоманд есть `--db PATH` и `--json` (машиночитаемый вывод;
-у `run` и `resume` это запись журнала + ключ `paused`).
+`--json` есть у всех подкоманд; `--db PATH` — у работающих с журналом
+(`run`, `list`, `show`, `resume`, `prune`). У `run`/`resume` `--json` — это
+запись журнала и ключ `paused`.
+
+`python -m app models` — ОДИН запрос `GET {BASE_URL}/models` (без LLM):
+печатает ID, доступные ключу, и сверяет их с `MANAGER_MODEL`/`WORKER_MODEL`;
+для отсутствующего ID — похожие варианты. Коды: `0` — оба ID из настроек
+в списке, `3` — нет ключа ИЛИ ID из настроек нет в списке, `5` — запрос
+`/models` не удался (сеть/HTTP/формат). Это замена угадыванию:
+«502 — Не удалось прочитать ответ модели» на конкретном имени ничего не
+говорит о том, какие имена у ключа есть.
 
 `list` печатает СОКРАЩЁННЫЙ `run_id` (8 символов: полный 32-символьный
 хеш делает строку таблицы нечитаемой). Поэтому `show` и `resume` принимают
@@ -279,9 +301,9 @@ python -m app resume a24f2cf0 --approve          # префикс разреша
 | 0 | `done` |
 | 1 | `needs_manual_review` |
 | 2 | `rejected` |
-| 3 | ошибка конфигурации/инфраструктуры ДО старта (нет ключа, прогон не в `awaiting_review`, запись не найдена, неоднозначный префикс `run_id`, неверная комбинация флагов `resume`, занятый `run_id`, `prune --keep < 1`) |
+| 3 | ошибка конфигурации/инфраструктуры ДО старта (нет ключа, прогон не в `awaiting_review`, запись не найдена, неоднозначный префикс `run_id`, неверная комбинация флагов `resume`, занятый `run_id`, `prune --keep < 1`, `models`: ID из настроек нет в списке) |
 | 4 | пауза: прогон ждёт решения человека -> `resume <run_id> --approve` |
-| 5 | внутренняя ошибка ВЫПОЛНЕНИЯ: `invoke` бросил исключение (в т.ч. `GraphRecursionError`); прогон помечается `needs_manual_review`, трейсбек НЕ печатается |
+| 5 | внутренняя ошибка ВЫПОЛНЕНИЯ: `invoke` бросил исключение (в т.ч. `GraphRecursionError`); прогон помечается `needs_manual_review`, трейсбек НЕ печатается; `doctor`/`models`: живой запрос не удался |
 
 `--feedback` означает «одобряю план, но с правками»: прогон уходит в
 доработку (`rework`), а `review_approved` остаётся True — иначе для
@@ -306,13 +328,13 @@ compiled = build_graph(
     runner=...,
     work_dir=...,
     human_review_enabled=False,
-    final_manager_review=True,
+    final_manager_review=False,
     max_revisions=3,
-    max_tool_iterations=8,
+    max_tool_iterations=4,
     sandbox_timeout_seconds=30,
 )
 state = compiled.invoke(
-    initial_state("задача", human_review_enabled=False), run_config(3, 8, "run-1")
+    initial_state("задача", human_review_enabled=False), run_config(3, 4, "run-1")
 )
 ```
 
@@ -396,9 +418,10 @@ SANDBOX_TEST_IMAGE=python:3.12-slim pytest -m docker -rs
 | `MANAGER_MODEL`, `WORKER_MODEL` | ID моделей: дорогая для менеджера, дешёвая для Рабочего |
 | `TEMPERATURE`, `REQUEST_TIMEOUT_SECONDS` | параметры вызова модели |
 | `STRUCTURED_OUTPUT_MODE` | `json` (по умолчанию) или `tool` — режим структурированного вывода менеджера |
-| `FINAL_MANAGER_REVIEW` | нужен ли один `final_review` менеджера в конце |
+| `FINAL_MANAGER_REVIEW` | нужен ли один `final_review` менеджера в конце (дефолт `false` — экономия) |
 | `HUMAN_REVIEW_ENABLED` | ставить ли паузу на одобрение человека |
-| `MAX_REVISIONS`, `MAX_TOOL_ITERATIONS` | лимиты ревизий и tool-итераций |
+| `MAX_REVISIONS`, `MAX_TOOL_ITERATIONS` | лимиты ревизий (3) и tool-итераций (4; было 8) |
+| `SANDBOX_ENABLED` | запускать ли скрипт в Docker (дефолт `true`; `false` — только статическая проверка, прогон не станет `done`) |
 | `WORK_DIR` | рабочий каталог инструментов (абсолютный после разрешения) |
 | `RUNS_DB_PATH` | файл SQLite: журнал `runs` + чекпоинты (по умолчанию `runs.db`) |
 | `SANDBOX_IMAGE`, `SANDBOX_MEMORY_LIMIT`, `SANDBOX_CPU_LIMIT`, `SANDBOX_TIMEOUT_SECONDS` | параметры Docker-песочницы |

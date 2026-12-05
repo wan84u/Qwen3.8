@@ -54,6 +54,7 @@ import config
 from app.agents._text import content_to_text
 from app.agents.llm import MissingApiKeyError, build_chat_model
 from app.agents.manager import ManagerAgent
+from app.agents.models import ModelsError, fetch_models, suggestions
 from app.agents.worker import WorkerAgent
 from app.graph.builder import build_graph, run_config
 from app.graph.checkpointer import make_sqlite_checkpointer
@@ -92,6 +93,14 @@ AWAITING_REVIEW = "awaiting_review"
 _NOT_FOUND_MARKERS = ("404", "NotFound")
 
 _V1_HINT = "проверьте BASE_URL: возможно, нужен суффикс /v1"
+
+#: Признаки того, что модель недоступна ключу/каталогу (5xx прокси или текст
+#: провайдера). Живой факт: claude-sonnet-5.5 отвечал «502 - Не удалось
+#: прочитать ответ модели» при рабочем deepseek-v4.1-flash-1017.
+_UNAVAILABLE_MARKERS = ("502", "503", "Модель недоступна")
+
+#: Подсказка при недоступной модели: список ID берётся не из головы, а из API.
+_MODELS_HINT = "список доступных ID: python -m app models (GET /models)"
 
 _ERRORS_HEAD = 5
 _TASK_PREVIEW = 60
@@ -174,6 +183,7 @@ def _build_compiled(
         # конвертация на уровне вызывающего кода).
         sandbox_timeout_seconds=int(settings.SANDBOX_TIMEOUT_SECONDS),
         checkpointer=checkpointer,
+        sandbox_enabled=settings.SANDBOX_ENABLED,
     )
     return compiled, checkpointer
 
@@ -688,6 +698,36 @@ def _probe_model(settings: config.Settings, role: str) -> _ProbeResult:
     )
 
 
+def _probe_role(
+    settings: config.Settings, role: str, results: dict[str, dict[str, Any]]
+) -> _ProbeResult:
+    """Живой вызов одной роли + запись результата для ``--json``."""
+    probe = _probe_model(settings, role)
+    results[role] = {
+        "ok": probe.ok,
+        "content": probe.content,
+        "finish_reason": probe.finish_reason,
+        "reasoning": probe.has_reasoning,
+        "detail": probe.detail,
+    }
+    return probe
+
+
+def _print_probe_line(role: str, probe: _ProbeResult) -> None:
+    """Строка результата + подсказка ПРИЧИНЫ: 404 -> /v1, 502 -> список ID.
+
+    502/«Модель недоступна» — это не наш код и не ключ: чаще всего такого ID
+    нет в каталоге у ключа. Точный перечень доступных ID отдаёт GET /models.
+    """
+    print(f"{role}: {'OK' if probe.ok else 'FAIL'} -> {probe.detail}")
+    if probe.ok:
+        return
+    if any(marker in probe.error_text for marker in _NOT_FOUND_MARKERS):
+        print(_V1_HINT)
+    elif any(marker in probe.error_text for marker in _UNAVAILABLE_MARKERS):
+        print(_MODELS_HINT)
+
+
 def _cmd_doctor(args: argparse.Namespace, settings: config.Settings) -> int:
     """Проверка окружения: ключ, BASE_URL, модели и живой мини-вызов ОБЕИХ.
 
@@ -719,20 +759,11 @@ def _cmd_doctor(args: argparse.Namespace, settings: config.Settings) -> int:
     results: dict[str, dict[str, Any]] = {}
     ok_all = True
     for role in ("manager", "worker"):
-        probe = _probe_model(settings, role)
-        results[role] = {
-            "ok": probe.ok,
-            "content": probe.content,
-            "finish_reason": probe.finish_reason,
-            "reasoning": probe.has_reasoning,
-            "detail": probe.detail,
-        }
+        probe = _probe_role(settings, role, results)
         if not args.json:
-            print(f"{role}: {'OK' if probe.ok else 'FAIL'} -> {probe.detail}")
+            _print_probe_line(role, probe)
         if not probe.ok:
             ok_all = False
-            if not args.json and any(marker in probe.error_text for marker in _NOT_FOUND_MARKERS):
-                print(_V1_HINT)
 
     if args.json:
         _print_json({"base_url": settings.BASE_URL, "api_key_set": True, "models": results})
@@ -740,6 +771,82 @@ def _cmd_doctor(args: argparse.Namespace, settings: config.Settings) -> int:
         return EXIT_INTERNAL_ERROR
     if not args.json:
         print("все проверки пройдены")
+    return EXIT_DONE
+
+
+# -------------------
+# models
+# ------------
+
+
+def _role_line(role: str, model_id: str, listing_models: tuple[str, ...]) -> str:
+    """Строка сверки одного ID настроек со списком (плюс похожие варианты)."""
+    name = role.upper() + "_MODEL"
+    if model_id in listing_models:
+        return f"{name} {model_id}: найден в списке"
+    similar = suggestions(model_id, listing_models)
+    hint = ", ".join(similar) if similar else "нет похожих"
+    return f"{name} {model_id}: НЕ НАЙДЕН в списке (похожие: {hint})"
+
+
+def _cmd_models(args: argparse.Namespace, settings: config.Settings) -> int:
+    """Список моделей, РЕАЛЬНО доступных ключу: ``GET {BASE_URL}/models``.
+
+    ЗАЧЕМ: 502/404 на конкретном ID ничего не говорят о том, какие ID у ключа
+    есть (доки провайдера: полный перечень отдаёт ``GET /v1/models``). Печатаем
+    ID, сверяем с ``MANAGER_MODEL``/``WORKER_MODEL``, а для ненайденного ID
+    даём похожие варианты — вместо перебора имён наугад.
+
+    Коды: 0 — запрос удался И оба ID из настроек в списке; 3 — нет ключа ИЛИ
+    ID из настроек нет в списке (это и есть проверка «настройки = реальность»);
+    5 — запрос не удался (сеть/HTTP/формат).
+    """
+    key = settings.PLUSVIBE_API_KEY.get_secret_value()
+    if not key:
+        print("PLUSVIBE_API_KEY не задан")
+        return EXIT_CONFIG_ERROR
+    try:
+        listing = fetch_models(
+            base_url=settings.BASE_URL,
+            api_key=key,
+            manager=settings.MANAGER_MODEL,
+            worker=settings.WORKER_MODEL,
+            timeout=settings.REQUEST_TIMEOUT_SECONDS,
+        )
+    except ModelsError as exc:
+        if args.json:
+            _print_json({"ok": False, "error": str(exc)})
+        else:
+            print(f"FAIL: {exc}")
+            if any(marker in str(exc) for marker in _NOT_FOUND_MARKERS):
+                print(_V1_HINT)
+        return EXIT_INTERNAL_ERROR
+
+    needle = (args.grep or "").strip().lower()
+    shown = tuple(m for m in listing.models if not needle or needle in m.lower())
+    missing = listing.missing
+    if args.json:
+        payload = listing.to_json()
+        payload["grep"] = needle or None
+        payload["shown"] = list(shown)
+        payload["ok"] = not missing
+        _print_json(payload)
+        return EXIT_CONFIG_ERROR if missing else EXIT_DONE
+
+    print(f"GET {listing.url}: моделей {len(listing.models)}")
+    if needle:
+        print(f"подстрока {args.grep!r}: подходит {len(shown)}")
+    for model_id in shown:
+        print(f"  {model_id}")
+    print(_role_line("manager", listing.manager, listing.models))
+    print(_role_line("worker", listing.worker, listing.models))
+    if missing:
+        print(
+            "FAIL: ID из настроек нет в списке — отредактируйте .env "
+            "(MANAGER_MODEL/WORKER_MODEL) по выводу выше"
+        )
+        return EXIT_CONFIG_ERROR
+    print("оба ID из настроек есть в списке")
     return EXIT_DONE
 
 
@@ -814,6 +921,14 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     doctor_parser.add_argument("--json", action="store_true", help="машиночитаемый вывод")
 
+    models_parser = subparsers.add_parser(
+        "models", help="список моделей, доступных ключу (GET /models)"
+    )
+    models_parser.add_argument(
+        "--grep", default=None, help="показать только ID, содержащие подстроку"
+    )
+    models_parser.add_argument("--json", action="store_true", help="машиночитаемый вывод")
+
     return parser
 
 
@@ -834,6 +949,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "resume": _cmd_resume,
         "prune": _cmd_prune,
         "doctor": _cmd_doctor,
+        "models": _cmd_models,
     }
     try:
         return handlers[str(args.command)](args, settings)

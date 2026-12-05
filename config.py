@@ -118,8 +118,12 @@ class Settings(BaseModel):
     # Режим структурированного вывода менеджера (см. StructuredOutputMode).
     STRUCTURED_OUTPUT_MODE: StructuredOutputMode = "json"
     # Финальный final_review менеджером при status=done; вызывается из
-    # finalize_node (этап 4); при false — пропуск, manager_calls за прогон = 1.
-    FINAL_MANAGER_REVIEW: bool = True
+    # finalize_node (этап 4). ДЕФОЛТ false (ЭКОНОМИЯ, этап 9): один прогон
+    # ИМЕЕТ ценность только если нужен вердикт дорогой модели, иначе это
+    # платный повторный обзор того, что уже проверено static_check и
+    # песочницей. При false — пропуск + запись в warnings (status=done без
+    # вердикта НЕ должен выглядеть как проверенный).
+    FINAL_MANAGER_REVIEW: bool = False
 
     # --- Политика и бюджеты ---
     # Вкл/выкл паузы на одобрение человека (источник правды в графе — State).
@@ -127,9 +131,17 @@ class Settings(BaseModel):
     # Максимум циклов доработки (static_check/sandbox-провал/фидбек человека).
     MAX_REVISIONS: int = Field(default=3, ge=0)
     # Максимум итераций tools_node -> worker в рамках одной ревизии.
-    MAX_TOOL_ITERATIONS: int = Field(default=8, ge=1)
+    # ДЕФОЛТ 4 (ЭКОНОМИЯ, этап 9): на живом прогоне `a24f2cf0` Рабочий тратил
+    # итерации на циклическую перезапись одного файла (17 вызовов Рабочего,
+    # 23 tool-вызова) — лимит 8 всё равно упирался в rework. Меньший лимит
+    # даёт ту же информацию раньше и дешевле; при необходимости поднять в .env.
+    MAX_TOOL_ITERATIONS: int = Field(default=4, ge=1)
 
     # --- Песочница ---
+    # Запускать ли скрипт в Docker (SANDBOX_ENABLED=false — ТОЛЬКО статическая
+    # проверка: прогон тогда не может стать done). Нужно для окружений без
+    # Docker и для дешёвой проверки графа; НЕ подменяет собой рабочий режим.
+    SANDBOX_ENABLED: bool = True
     SANDBOX_TIMEOUT_SECONDS: float = Field(default=30.0, gt=0.0)
     # Лимит памяти контейнера (docker --memory / rlimit).
     SANDBOX_MEMORY_LIMIT: str = "512m"

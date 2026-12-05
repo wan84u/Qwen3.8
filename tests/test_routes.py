@@ -212,6 +212,20 @@ def test_static_no_errors_to_sandbox() -> None:
     assert route_after_static(_state(errors=[], revision_count=5), max_revisions=3) == sandbox_node
 
 
+def test_static_no_errors_sandbox_disabled_to_finalize() -> None:
+    """SANDBOX_ENABLED=false: без запуска -> finalize (не sandbox_node)."""
+    state = _state(errors=[], revision_count=0)
+
+    assert route_after_static(state, max_revisions=3, sandbox_enabled=False) == finalize_node
+
+
+def test_static_errors_still_rework_when_sandbox_disabled() -> None:
+    """Выключенная песочница НЕ отменяет доработку по статическим ошибкам."""
+    state = _state(errors=["SyntaxError"], revision_count=1)
+
+    assert route_after_static(state, max_revisions=3, sandbox_enabled=False) == rework_node
+
+
 # ---------------------------------------------------------------------------
 # route_after_sandbox
 # ---------------------------------------------------------------------------

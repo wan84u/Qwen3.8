@@ -99,6 +99,7 @@ def _graph(
     checkpointer: Any = None,
     max_revisions: int = MAX_REVISIONS,
     max_tool_iterations: int = MAX_TOOL_ITERATIONS,
+    sandbox_enabled: bool = True,
 ) -> Any:
     registry = build_default_registry(work_dir)
     return build_graph(
@@ -113,6 +114,7 @@ def _graph(
         max_tool_iterations=max_tool_iterations,
         sandbox_timeout_seconds=30,
         checkpointer=checkpointer,
+        sandbox_enabled=sandbox_enabled,
     )
 
 
@@ -155,6 +157,22 @@ def test_happy_path(tmp_path: Path, final_review: bool, expected_manager_calls: 
         manager_model.assert_exhausted()
     else:
         assert state["final_verdict"] is None
+
+
+def test_sandbox_disabled_never_runs_and_never_done(tmp_path: Path) -> None:
+    """SANDBOX_ENABLED=false: раннер НЕ зовётся, статус не ``done``."""
+    manager_model = ScriptedChatModel(scripted=[_plan_json()])
+    worker_model = ScriptedChatModel(scripted=[ai("", tool_calls=[_write_call()]), ai("готово")])
+    runner = _ok_runner()
+    compiled = _graph(manager_model, worker_model, runner, tmp_path, sandbox_enabled=False)
+
+    state = compiled.invoke(_initial(), run_config(MAX_REVISIONS, MAX_TOOL_ITERATIONS, "run-nosbx"))
+
+    assert state["status"] == "needs_manual_review"
+    assert runner.calls == [], "выключенная песочница не должна запускать скрипт"
+    assert nd.SANDBOX_DISABLED_WARNING in state["warnings"]
+    assert state["final_verdict"] is None
+    assert [c.kind for c in state["test_results"]] == ["static"]
 
 
 # ---------------------------------------------------------------------------

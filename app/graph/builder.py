@@ -64,11 +64,13 @@ def recursion_limit_for(max_revisions: int, max_tool_iterations: int) -> int:
         limit         = 2 * attempts * per_attempt
         возврат       = max(limit, 10)
 
-    Расчёт для MAX_REVISIONS=3, MAX_TOOL_ITERATIONS=8::
+    Расчёт для дефолтов проекта (MAX_REVISIONS=3, MAX_TOOL_ITERATIONS=4)::
 
         attempts    = 1 + 3 = 4
-        per_attempt = 2 * 8 + 6 = 22
-        limit       = 2 * 4 * 22 = 176
+        per_attempt = 2 * 4 + 6 = 14
+        limit       = 2 * 4 * 14 = 112
+
+    Прежний дефолт tool-итераций (8) давал 176 — с этапа 9 их 4 (экономия).
     """
 
     attempts = 1 + max(int(max_revisions), 0)
@@ -103,8 +105,15 @@ def build_graph(
     max_tool_iterations: int,
     sandbox_timeout_seconds: int,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    sandbox_enabled: bool = True,
 ) -> CompiledStateGraph[RunState, None, RunState, RunState]:
-    """Собирает и компилирует граф прогона (9 узлов, имена — из ``routes``)."""
+    """Собирает и компилирует граф прогона (9 узлов, имена — из ``routes``).
+
+    ``sandbox_enabled=False`` НЕ убирает узел из графа (иначе разошлись бы
+    ``routes.TRANSITIONS``, mermaid в README и path_map): узел остаётся, но
+    ``route_after_static`` в него не ведёт, а ``finalize_node`` не даёт статус
+    ``done`` — «не запускали» ≠ «проверено».
+    """
     if human_review_enabled and checkpointer is None:
         raise ValueError(
             "human_review_enabled=True требует checkpointer: interrupt_before без "
@@ -117,13 +126,17 @@ def build_graph(
     graph.add_node(routes.worker_node, nodes.make_worker_node(worker))
     graph.add_node(routes.tools_node, nodes.make_tools_node(registry))
     graph.add_node(
-        routes.static_check_node, nodes.make_static_check_node(work_dir, max_tool_iterations)
+        routes.static_check_node,
+        nodes.make_static_check_node(work_dir, max_tool_iterations, sandbox_enabled),
     )
     graph.add_node(
         routes.sandbox_node, nodes.make_sandbox_node(runner, work_dir, sandbox_timeout_seconds)
     )
     graph.add_node(routes.rework_node, nodes.rework)
-    graph.add_node(routes.finalize_node, nodes.make_finalize_node(manager, final_manager_review))
+    graph.add_node(
+        routes.finalize_node,
+        nodes.make_finalize_node(manager, final_manager_review, sandbox_enabled),
+    )
     graph.add_node(routes.reject_node, nodes.reject)
 
     graph.add_edge(START, routes.manager_plan_node)
@@ -151,7 +164,9 @@ def build_graph(
     )
     graph.add_conditional_edges(
         routes.static_check_node,
-        functools.partial(routes.route_after_static, max_revisions=max_revisions),
+        functools.partial(
+            routes.route_after_static, max_revisions=max_revisions, sandbox_enabled=sandbox_enabled
+        ),
         path_map=[routes.sandbox_node, routes.rework_node, routes.finalize_node],
     )
     graph.add_conditional_edges(

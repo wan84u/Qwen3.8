@@ -791,7 +791,9 @@ def test_static_success_no_errors(tmp_path: Path) -> None:
     update = nd.make_static_check_node(tmp_path, 8)(_state(manager_plan=plan))
 
     assert update["errors"] == []
-    assert "warnings" not in update
+    # warnings возвращается ВСЕГДА (пустой список — чисто) — его складывает
+    # _static_check_warnings: tool-cap и/или выключенная песочница.
+    assert update["warnings"] == []
 
 
 def test_static_tool_cap_warning_accumulates(tmp_path: Path) -> None:
@@ -809,6 +811,17 @@ def test_static_tool_cap_warning_accumulates(tmp_path: Path) -> None:
     assert update["warnings"] == [nd.TOOL_CAP_WARNING]
     merged = _apply(state["warnings"], update["warnings"])
     assert merged == ["предыдущее предупреждение", nd.TOOL_CAP_WARNING]
+
+
+def test_static_check_sandbox_disabled_warning(tmp_path: Path) -> None:
+    """Статическая проверка при sandbox=false оставляет честное предупреждение."""
+    (tmp_path / "main.py").write_text("print(1)\n", encoding="utf-8")
+    update = nd.make_static_check_node(tmp_path, 4, sandbox_enabled=False)(
+        _state(manager_plan=_plan())
+    )
+
+    assert update["errors"] == []
+    assert update["warnings"] == [nd.SANDBOX_DISABLED_WARNING]
 
 
 # ---------------------------------------------------------------------------
@@ -1046,11 +1059,31 @@ def test_finalize_no_plan_manual_review() -> None:
 
 
 def test_finalize_review_disabled_skips_manager() -> None:
-    """final_manager_review=False -> done без вызова менеджера (manager_calls = 0)."""
+    """final_manager_review=False -> done без вызова менеджера + warning.
+
+    Warning обязателен: ``done`` без вердикта не должен выглядеть как
+    проверенный результат (экономия FINAL_MANAGER_REVIEW=false).
+    """
     model = ScriptedChatModel(scripted=[_verdict(True)])
     update = nd.make_finalize_node(_manager(model), False)(_state(manager_plan=_plan()))
 
-    assert update == {"status": "done"}
+    assert update["status"] == "done"
+    assert update["warnings"] == [nd.NO_FINAL_REVIEW_WARNING]
+    assert model.calls == 0
+
+
+def test_finalize_sandbox_disabled_is_not_done() -> None:
+    """SANDBOX_ENABLED=false -> needs_manual_review без вызова менеджера.
+
+    Скрипт НЕ запускался: ``done`` тут означал бы «проверено» без запуска.
+    """
+    model = ScriptedChatModel(scripted=[_verdict(True)])
+    node = nd.make_finalize_node(_manager(model), True, sandbox_enabled=False)
+
+    update = node(_state(manager_plan=_plan()))
+
+    assert update["status"] == "needs_manual_review"
+    assert update["warnings"] == [nd.SANDBOX_DISABLED_WARNING]
     assert model.calls == 0
 
 

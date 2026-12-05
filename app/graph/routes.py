@@ -138,19 +138,23 @@ def route_after_worker(
 
 
 def route_after_static(
-    state: RunState, *, max_revisions: int
+    state: RunState, *, max_revisions: int, sandbox_enabled: bool = True
 ) -> Literal["sandbox_node", "rework_node", "finalize_node"]:
     """После static_check_node. ``errors`` — ошибки ТЕКУЩЕЙ попытки (replace).
 
     1. errors непустые и ``revision_count >= max_revisions`` -> finalize_node
        (доработки исчерпаны: 1 основная попытка + max_revisions доработок).
     2. errors непустые (и ревизии есть) -> rework_node.
-    3. ошибок нет -> sandbox_node.
+    3. ошибок нет и ``sandbox_enabled`` -> sandbox_node.
+    4. ошибок нет, но песочница выключена -> finalize_node (запуска не будет;
+       finalize сам не даст статус ``done``: «не запускали» != «проверено»).
     """
     if state.get("errors"):
         if int(state.get("revision_count", 0)) >= max_revisions:
             return finalize_node
         return rework_node
+    if not sandbox_enabled:
+        return finalize_node
     return sandbox_node
 
 

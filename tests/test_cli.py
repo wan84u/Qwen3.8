@@ -30,6 +30,7 @@ from langgraph.graph.state import CompiledStateGraph
 import config
 from app.agents.llm import MissingApiKeyError
 from app.agents.manager import ManagerAgent
+from app.agents.models import ModelList, ModelsError
 from app.agents.worker import WorkerAgent
 from app.cli import _build_parser, _has_not_found, main
 from app.graph.builder import build_graph, run_config
@@ -137,9 +138,15 @@ class _FakeFactory:
 
 @pytest.fixture(autouse=True)
 def cli_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Настройки CLI через env: WORK_DIR и RUNS_DB_PATH в tmp_path."""
+    """Настройки CLI через env: WORK_DIR и RUNS_DB_PATH в tmp_path.
+
+    ``FINAL_MANAGER_REVIEW=true`` ВКЛЮЧЁН ЯВНО: дефолт проекта теперь false
+    (экономия), а CLI-тесты про сквозное поведение должны проверять ветку
+    С вердиктом; дефолт-экономия проверяется отдельным тестом ниже.
+    """
     monkeypatch.setenv("WORK_DIR", str(tmp_path / "work"))
     monkeypatch.setenv("RUNS_DB_PATH", str(tmp_path / "runs.db"))
+    monkeypatch.setenv("FINAL_MANAGER_REVIEW", "true")
     config.reset_settings_cache()
 
 
@@ -1103,6 +1110,23 @@ def test_doctor_model_404_prints_v1_hint_and_returns_five(
     assert "secret-key-value" not in out
 
 
+def test_doctor_502_prints_models_hint_and_returns_five(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Живой кейс (claude-sonnet-5.5): 502 -> FAIL + подсказка про models, код 5."""
+    _keyed_env(monkeypatch)
+    model = _FakeChat(exc=RuntimeError("Error code: 502 - Не удалось прочитать ответ модели"))
+    _doctor_env(monkeypatch, model)
+
+    code = main(["doctor"])
+
+    out = capsys.readouterr().out
+    assert code == 5
+    assert "manager: FAIL" in out
+    assert "502" in out
+    assert "python -m app models" in out, "502 -> подсказка про список доступных ID"
+
+
 def test_prune_json_output(
     db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -1449,4 +1473,192 @@ def test_doctor_json_empty_content_reasoning_fields(
     assert entry["content"] == ""
     assert entry["finish_reason"] == "length"
     assert entry["reasoning"] is True
-    assert entry["ok"] is False
+
+
+# ------------
+# models: список моделей ключа (GET /models)
+# ------------
+
+MANAGER_ID = "claude-sonnet-5.5"
+WORKER_ID = "deepseek-v4.1-flash-1017"
+
+
+def _models_env(
+    monkeypatch: pytest.MonkeyPatch, models: tuple[str, ...], *, exc: BaseException | None = None
+) -> list[dict[str, Any]]:
+    """Подмена сети в ``app.cli.fetch_models``: список ID или ошибка.
+
+    env выставляется здесь же: тесты не должны зависеть от .env машины.
+    """
+    monkeypatch.setenv("PLUSVIBE_API_KEY", "secret-key-value")
+    monkeypatch.setenv("MANAGER_MODEL", MANAGER_ID)
+    monkeypatch.setenv("WORKER_MODEL", WORKER_ID)
+    config.reset_settings_cache()
+    calls: list[dict[str, Any]] = []
+
+    def fake_fetch(**kwargs: Any) -> ModelList:
+        calls.append(kwargs)
+        if exc is not None:
+            raise exc
+        return ModelList(
+            url=kwargs["base_url"].rstrip("/") + "/models",
+            models=models,
+            manager=kwargs["manager"],
+            worker=kwargs["worker"],
+        )
+
+    monkeypatch.setattr("app.cli.fetch_models", fake_fetch)
+    return calls
+
+
+def test_models_prints_list_and_confirms_configured_ids(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Оба ID настроек в списке -> код 0, ключ не печатается."""
+    calls = _models_env(monkeypatch, ("aaa-model", MANAGER_ID, WORKER_ID))
+
+    code = main(["models"])
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "моделей 3" in out
+    assert "  aaa-model" in out
+    assert f"MANAGER_MODEL {MANAGER_ID}: найден в списке" in out
+    assert f"WORKER_MODEL {WORKER_ID}: найден в списке" in out
+    assert "secret-key-value" not in out
+    # Сеть не дёргается напрямую: вызов идёт через подменённый fetch_models.
+    assert len(calls) == 1
+    assert calls[0]["manager"] == MANAGER_ID and calls[0]["worker"] == WORKER_ID
+
+
+def test_models_missing_configured_id_returns_three_with_suggestions(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """ID из настроек нет в списке -> код 3 и похожие варианты (живой кейс 502)."""
+    _models_env(monkeypatch, ("anthropic/claude-opus-5", WORKER_ID))
+
+    code = main(["models"])
+
+    out = capsys.readouterr().out
+    assert code == 3
+    assert f"MANAGER_MODEL {MANAGER_ID}: НЕ НАЙДЕН" in out
+    assert "anthropic/claude-opus-5" in out
+    assert "FAIL: ID из настроек нет в списке" in out
+
+
+def test_models_grep_filters_output(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--grep фильтрует печатаемые ID, но сверка настроек идёт по ПОЛНОМУ списку."""
+    _models_env(monkeypatch, (MANAGER_ID, WORKER_ID, "glm-5.3-flash:free"))
+
+    code = main(["models", "--grep", "GLM"])
+
+    out = capsys.readouterr().out
+    assert code == 0, "сверка по полному списку: оба ID на месте"
+    assert "подходит 1" in out
+    assert "  glm-5.3-flash:free" in out
+    assert f"  {WORKER_ID}" not in out, "несовпавший ID в списке не печатается"
+
+
+def test_models_json_is_valid_and_machine_readable(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--json: ok/count/models/roles/shown; код 0 когда всё нашлось."""
+    _models_env(monkeypatch, (MANAGER_ID, WORKER_ID))
+
+    code = main(["models", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 0
+    assert payload["ok"] is True
+    assert payload["count"] == 2
+    assert payload["roles"]["manager"]["found"] is True
+    assert payload["shown"] == [MANAGER_ID, WORKER_ID]
+    assert payload["grep"] is None
+
+
+def test_models_json_missing_id_is_not_ok(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--json при отсутствующем ID: ok=false, found=false, код 3."""
+    _models_env(monkeypatch, (WORKER_ID,))
+
+    code = main(["models", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 3
+    assert payload["ok"] is False
+    assert payload["roles"]["manager"] == {"id": MANAGER_ID, "found": False}
+
+
+def test_models_without_key_returns_three(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Нет ключа -> код 3 и никакого сетевого вызова."""
+    calls = _models_env(monkeypatch, (MANAGER_ID,))
+    monkeypatch.delenv("PLUSVIBE_API_KEY", raising=False)
+    config.reset_settings_cache()
+
+    code = main(["models"])
+
+    assert code == 3
+    assert "PLUSVIBE_API_KEY" in capsys.readouterr().out
+    assert calls == [], "без ключа список не запрашивается"
+
+
+# ------------
+# Экономия: final_review по умолчанию выключен
+# ------------
+
+
+def test_run_with_final_review_disabled_skips_manager(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """FINAL_MANAGER_REVIEW=false -> done без вердикта, manager_calls == 1.
+
+    Дефолт проекта теперь false (экономия): CLI обязан не звать менеджера в
+    конце и не писать ложный final_verdict; причина видна в warnings.
+    """
+    monkeypatch.setenv("FINAL_MANAGER_REVIEW", "false")
+    config.reset_settings_cache()
+    _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+
+    code = _run(db, "--task", "t", "--thread-id", "r-noreview")
+
+    assert code == 0
+    record = _record(db, "r-noreview")
+    assert record is not None
+    assert record.status == "done"
+    assert record.final_verdict is None, "вердикта не должно быть"
+    assert record.budget is not None
+    assert record.budget["manager_calls"] == 1, "только планирование"
+    assert "final review disabled: no verdict recorded" in record.warnings
+
+
+def test_models_network_failure_returns_five_with_v1_hint(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Сбой запроса -> код 5; при 404 — подсказка про /v1."""
+    _models_env(monkeypatch, (), exc=ModelsError("HTTP 404 на .../models: Not Found"))
+
+    code = main(["models"])
+
+    out = capsys.readouterr().out
+    assert code == 5
+    assert "FAIL: HTTP 404" in out
+    assert "суффикс /v1" in out
+
+
+def test_models_json_network_failure_returns_five(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--json при сбое: только JSON с ok=false и error, код 5."""
+    _models_env(monkeypatch, (), exc=ModelsError("сеть недоступна (URLError: timed out)"))
+
+    code = main(["models", "--json"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert code == 5
+    assert payload["ok"] is False
+    assert "сеть недоступна" in payload["error"]

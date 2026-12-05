@@ -90,6 +90,10 @@ MANAGER_ERROR_LIMIT = 500
 NO_PYTHON_SCRIPT_ERROR = "no Python script was produced"
 #: Запись в warnings при принудительном переходе по tool-cap.
 TOOL_CAP_WARNING = "tool iteration cap reached; forced static check"
+#: Песочница выключена (SANDBOX_ENABLED=false): скрипт НЕ запускался.
+SANDBOX_DISABLED_WARNING = "sandbox disabled: script was not executed"
+#: final_review выключен (FINAL_MANAGER_REVIEW=false): вердикта нет.
+NO_FINAL_REVIEW_WARNING = "final review disabled: no verdict recorded"
 
 #: Обновление состояния, которое возвращает узел (частичное).
 NodeUpdate = dict[str, Any]
@@ -502,7 +506,21 @@ def make_tools_node(registry: ToolRegistry) -> NodeFn:
 # ---------------------------------------------------------------------------
 
 
-def make_static_check_node(work_dir: Path, max_tool_iterations: int) -> NodeFn:
+def _static_check_warnings(
+    state: RunState, max_tool_iterations: int, sandbox_enabled: bool
+) -> list[str]:
+    """Warnings static_check: сработавший tool-cap и выключенная песочница."""
+    warnings: list[str] = []
+    if tool_cap_reached(state, max_tool_iterations):
+        warnings.append(TOOL_CAP_WARNING)
+    if not sandbox_enabled:
+        warnings.append(SANDBOX_DISABLED_WARNING)
+    return warnings
+
+
+def make_static_check_node(
+    work_dir: Path, max_tool_iterations: int, sandbox_enabled: bool = True
+) -> NodeFn:
     """Узел статической проверки: ``errors`` ЗАМЕНЯЮТСЯ на каждом вызове.
 
     Пишет CheckResult в ``test_results`` (оператор.add): без этого
@@ -520,8 +538,8 @@ def make_static_check_node(work_dir: Path, max_tool_iterations: int) -> NodeFn:
             "errors": errors,
             "test_results": [_check_result("static_check", "static", not errors, state, errors)],
         }
-        if tool_cap_reached(state, max_tool_iterations):
-            update["warnings"] = [TOOL_CAP_WARNING]
+        # Warnings: tool-cap и выключенная песочница (_static_check_warnings).
+        update["warnings"] = _static_check_warnings(state, max_tool_iterations, sandbox_enabled)
         return update
 
     return static_check_node
@@ -601,7 +619,21 @@ def rework(state: RunState) -> NodeUpdate:
 # ---------------------------------------------------------------------------
 
 
-def make_finalize_node(manager: ManagerAgent, final_manager_review: bool) -> NodeFn:
+def _finalize_skip(final_manager_review: bool, sandbox_enabled: bool) -> NodeUpdate:
+    """Итог finalize БЕЗ вызова менеджера (экономия по настройкам).
+
+    * песочница выключена -> ``needs_manual_review``: скрипт НЕ запускался,
+      и ``done`` читался бы как «проверено»;
+    * иначе (выключен только final_review) -> ``done`` + warning: вердикта нет.
+    """
+    if not sandbox_enabled:
+        return {"status": "needs_manual_review", "warnings": [SANDBOX_DISABLED_WARNING]}
+    return {"status": "done", "warnings": [NO_FINAL_REVIEW_WARNING]}
+
+
+def make_finalize_node(
+    manager: ManagerAgent, final_manager_review: bool, sandbox_enabled: bool = True
+) -> NodeFn:
     """Узел завершения: порядок решений фиксирован (см. ТЗ 4B-1, п. 8)."""
 
     def finalize_node(state: RunState) -> NodeUpdate:
@@ -621,8 +653,8 @@ def make_finalize_node(manager: ManagerAgent, final_manager_review: bool) -> Nod
                 "status": "needs_manual_review",
                 "warnings": ["no manager plan at finalize; final review is not called"],
             }
-        if not final_manager_review:
-            return {"status": "done"}
+        if not final_manager_review or not sandbox_enabled:
+            return _finalize_skip(final_manager_review, sandbox_enabled)
 
         review_input = ReviewInput(
             goal=plan.goal,

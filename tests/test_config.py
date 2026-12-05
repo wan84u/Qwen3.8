@@ -64,10 +64,13 @@ def test_defaults_all_fields() -> None:
     assert s.TEMPERATURE == 0.2
     assert s.REQUEST_TIMEOUT_SECONDS == 120.0
     assert s.STRUCTURED_OUTPUT_MODE == "json"
-    assert s.FINAL_MANAGER_REVIEW is True
+    # ЭКОНОМИЯ (этап 9): final_review по умолчанию ВЫКЛЮЧЕН (было True).
+    assert s.FINAL_MANAGER_REVIEW is False
     assert s.HUMAN_REVIEW_ENABLED is False
     assert s.MAX_REVISIONS == 3
-    assert s.MAX_TOOL_ITERATIONS == 8
+    # ЭКОНОМИЯ (этап 9): tool-итераций 4 вместо 8 (было 8).
+    assert s.MAX_TOOL_ITERATIONS == 4
+    assert s.SANDBOX_ENABLED is True
     assert s.SANDBOX_TIMEOUT_SECONDS == 30.0
     assert s.SANDBOX_MEMORY_LIMIT == "512m"
     assert s.SANDBOX_CPU_LIMIT == 1.0
@@ -76,8 +79,9 @@ def test_defaults_all_fields() -> None:
     assert s.RUNS_DB_PATH == config.PROJECT_ROOT / "runs.db"
 
 
-def test_all_seventeen_fields_present() -> None:
-    assert len(config.Settings.model_fields) == 17
+def test_all_eighteen_fields_present() -> None:
+    # 18 = 17 прежних + SANDBOX_ENABLED (этап 9).
+    assert len(config.Settings.model_fields) == 18
 
 
 # ---------------------------------------------------------------------------

@@ -1,19 +1,22 @@
 # HANDOFF: состояние проекта
 
-Обновлено: ЭТАП 8 СДЕЛАН (308f914) + hotfix после stage 8 в рабочем дереве
-(doctor: пустой content = FAIL; Рабочий: пустой ответ = blocked; `show`/
-`resume` по префиксу `run_id`) — коммит выполняет пользователь.
-Стартовый коммит этапа 8 — fe9f419 ("stage 7").
+Обновлено: ЭТАП 9 — код в рабочем дереве, ЖДЁТ КОММИТА (коммит выполняет
+пользователь). Этап 8 и hotfix после него закоммичены: 308f914 ("stage 8"),
+0c5af90 (hotfix: doctor empty-content, blocked on reasoning truncation,
+run_id prefix, entrypoint strip), 9f2f02f (docs: решение (в) по ro `/work`).
+Стартовый коммит этапа 9 — 9f2f02f.
 
 Коммиты: 9f72f34 (stage 0), ae118d5 (stage 1), 496be1d (stage 2),
 009effb (stage 2 fixes), bca6756 (stage 3), 9cc35c8 (pre-stage-4 fixes),
 5b593a2 (stage 4A), e5f4ec3 (stage 4B-1), 6583d2f (stage 4B-2),
 1a51168 (stage 5), 32aa030 (stage 6), fe9f419 (stage 7), 308f914 (stage 8),
-hotfix после stage 8 — в рабочем дереве (коммит выполняет пользователь).
+0c5af90 (hotfix после stage 8), 9f2f02f (docs: решение (в) — ro `/work`),
+этап 9 — в рабочем дереве (коммит выполняет пользователь).
 
 ## Как продолжить работу
-- Точки входа: `app/cli.py` (6 подкоманд, коды возврата 0-5) —
-  ЕДИНСТВЕННОЕ место, читающее `config.get_settings()`.
+- Точки входа: `app/cli.py` (7 подкоманд: run/list/show/resume/prune/doctor/
+  models, коды возврата 0-5) — ЕДИНСТВЕННОЕ место, читающее
+  `config.get_settings()`.
 - Граф: `app/graph/builder.py` (`build_graph`, `run_config`),
   `app/graph/routes.py` (имена узлов + `TRANSITIONS`),
   `app/graph/nodes.py` (9 узлов), `app/graph/static_check.py`,
@@ -23,11 +26,18 @@ hotfix после stage 8 — в рабочем дереве (коммит вы�
   (`save_run`/`get_run`/`list_runs`/`list_old_run_ids`/`delete_run`/`mark_failed`).
 - Тесты: `.venv\Scripts\python.exe -m pytest` (без сети/ключей/Docker);
   `-m docker` — с `SANDBOX_TEST_IMAGE`; `-m live` — живой вызов API.
+  ВНИМАНИЕ (приёмка 9.1): в рабочем дереве `tests/test_cli.py` НЕ ПАРСИТСЯ
+  (в строке 1 лишние байты `С С` перед открывающим `"""`), поэтому
+  `pytest`/`ruff`/`mypy` падают на СИНТАКСИСЕ этого файла, а не на коде.
+  Содержимое тестов при этом корректно: на копии с убранными 5 байтами
+  прогон даёт `943 passed, 6 skipped`, ruff check и mypy (strict) чисто.
+  Файл НЕ правился (tests/** — только доклад).
 - Известные остатки — раздел «Открытые пункты после проекта» ниже.
 - При 404: сначала `python -m app doctor` (печатает BASE_URL и OK/FAIL по
   обеим моделям); подсказка «возможно, нужен суффикс /v1» печатается и в
-  `run`/`resume`, и в `doctor`. Факты живой проверки API — раздел
-  «Живая проверка API (факт)» ниже.
+  `run`/`resume`, и в `doctor`. При 502 подсказка другая:
+  `python -m app models` (какие ID реально доступны ключу). Факты живой
+  проверки API — раздел «Живая проверка API (факт)» ниже.
 
 ## Живая проверка API (факт)
 Выполнена пользователем ПОСЛЕ stage 8 (308f914): сырой POST
@@ -43,6 +53,13 @@ hotfix после stage 8 — в рабочем дереве (коммит вы�
   API-ключа».
 - BASE_URL — с суффиксом `/v1` (фактом подтверждено; решение «не добавлять
   суффикс в код» сохранено).
+- ФАКТ этапа 9 (живой `python -m app models`, т.е. `GET {BASE_URL}/models`):
+  claude-sonnet-5.5 ПРИСУТСТВУЕТ в каталоге этого ключа. Значит 502 —
+  сбой канала/провайдера, а НЕ следствие неверного имени модели. Прежняя
+  формулировка «точные ID неизвестны» (как и «ID живым вызовом не
+  проверены») УСТАРЕЛА: имена известны из каталога, а доступность
+  конкретного ID проверяется командой `models` (код 3 — ID из настроек нет
+  в списке). В прогоне приёмки 9.1 живой вызов НЕ повторялся (без сети).
 - Открытые пункты: повторная проверка 502 у провайдера; вернуть менеджера
   на claude-sonnet-5.5, когда маршрут оживёт; оценить бюджет
   reasoning-менеджера по полю budget в журнале.
@@ -99,6 +116,30 @@ hotfix после stage 8 — в рабочем дереве (коммит вы�
 Факт после hotfix: 903 passed, 6 skipped (1 live + 5 docker).
 ruff check / ruff format --check / mypy (strict) чисто.
 
+## Приёмка этапа 9.1 (факт)
+- Содержимое тестов этапа 9 СОВПАЛО с ожиданием: **943 passed,
+  6 skipped** (1 live + 5 docker). Число получено прогоном
+  `python -m pytest -q --no-header -p no:cacheprovider` на КОПИИ
+  репозитория с починенной строкой 1 `tests/test_cli.py`.
+- В САМОМ рабочем дереве тот же прогон падает на сборке:
+  `ERROR tests/test_cli.py` / `Interrupted: 1 error during collection`
+  -> `871 passed, 6 skipped, 1 error` (с `--continue-on-collection-errors`).
+  ПРИЧИНА — 5 лишних байт в начале файла: `d0 a1 20 d0 a1` (= `С С`)
+  перед открывающими `22 22 22` (= `"""`). Дальше файл цел:
+  68 test-функций, ast после среза префикса — OK, прогон — 943 passed.
+- `ruff check .` -> `invalid-syntax` (только `tests\test_cli.py:1`),
+  `ruff format --check .` -> те же 2 ошибки синтаксиса,
+  `mypy` -> `1 error in 1 file (errors prevented further checking)`.
+  На копии без лишних байтов: ruff check «All checks passed!», mypy
+  «Success: no issues found in 62 source files», ruff format — единственное
+  замечание: `tests\test_cli.py:1118` — `_FakeChat(...)` в 3 строки вместо 1
+  (`test_doctor_502_prints_models_hint_and_returns_five`).
+- Точечно `tests/test_cli.py -k "doctor"` -> 11 passed; `-k "models"` ->
+  11 passed; объединение 19 тестов -> **19 passed** (на копии; в рабочем
+  дереве тот же выбор падает на сборке).
+- ФАЙЛ `tests/test_cli.py` НЕ правился: правило этапа — `tests/**`
+  только доклад о расхождении. Починка — отдельное решение пользователя.
+
 ## Цель
 Мультиагент на LangGraph: Менеджер (дорогая модель, без tools) планирует,
 классифицирует риск и делает один final_review; Рабочий (дешёвая модель,
@@ -110,10 +151,11 @@ bind_tools только у него) исполняет. Human review опцио
   Рабочий исполняет. Экономия токенов — приоритет.
 - Один ключ PLUSVIBE_API_KEY (SecretStr); BASE_URL литерал только в config.py.
 - Модели по умолчанию: MANAGER_MODEL=claude-sonnet-5.5,
-  WORKER_MODEL=google/gemini-3.8-flash. ID живым вызовом не проверены,
-  API не вызывать. ФАКТ (после hotfix): менеджер ВРЕМЕННО на
-  deepseek-v4.1-flash-1017 из-за 502 у claude-sonnet-5.5 (см. «Открытые
-  пункты» и «Живая проверка API (факт)»).
+  WORKER_MODEL=google/gemini-3.8-flash. Имена СВЕРЕНЫ с каталогом ключа
+  (этап 9, `python -m app models`): claude-sonnet-5.5 в каталоге ЕСТЬ,
+  его 502 — сбой канала, а не имени. ФАКТ: менеджер ВРЕМЕННО на
+  deepseek-v4.1-flash-1017 из-за этого 502 (см. «Открытые пункты» и
+  «Живая проверка API (факт)»).
 - Пауза: статический interrupt_before + условное ребро; динамический
   interrupt() не используем. Resume через update_state + invoke(None);
   сигнатуры проверить по установленной версии (langgraph 1.2.20) до этапа 5.
@@ -124,7 +166,8 @@ bind_tools только у него) исполняет. Human review опцио
 - Отдельного classify_action нет: риск приходит в ManagerPlan.risk.
 - Структурированный вывод менеджера: режим json по умолчанию, один repair.
 - Сериализация чекпоинтера: allowlist STATE_SERDE_TYPES.
-- Лимиты: MAX_REVISIONS=3, MAX_TOOL_ITERATIONS=8, счётчики раздельные.
+- Лимиты: MAX_REVISIONS=3, MAX_TOOL_ITERATIONS=4 (этап 9; было 8),
+  FINAL_MANAGER_REVIEW=false (этап 9; было True), счётчики раздельные.
 - manager_calls за прогон: 1 на план + не более 1 на final_review;
   tool_calls у менеджера запрещены (ok=False, manager_tool_call_forbidden).
 - Песочница: только Docker, без Docker отказ (fail closed).
@@ -330,6 +373,48 @@ bind_tools только у него) исполняет. Human review опцио
     демон, `pytest -m docker`).
   * Откаты проверены: порядок «чекпоинты до журнала» и защита
     awaiting_review ловятся тестами (см. отчёт этапа 8).
+- Этап 9 (экономия токенов, команда `models`, `SANDBOX_ENABLED`): КОД В
+  РАБОЧЕМ ДЕРЕВЕ, ЖДЁТ КОММИТА (коммит выполняет пользователь).
+  * НОВЫЕ ДЕФОЛТЫ (`config.py`, `Settings`):
+    - `FINAL_MANAGER_REVIEW = False` (было True): `final_review` в `done`
+      НЕ вызывается, `manager_calls` за прогон = 1 (только план), в
+      `warnings` — `final review disabled: no verdict recorded`;
+    - `MAX_TOOL_ITERATIONS = 4` (было 8): живой прогон `a24f2cf0` показал,
+      что лимит 8 упирался в rework всё равно (17 вызовов Рабочего,
+      23 tool-вызова); следствие — `recursion_limit_for(3, 4) = 112`
+      (было 176 при 8);
+    - `SANDBOX_ENABLED = True` — НОВОЕ поле: при `false` узел песочницы
+      остаётся в графе, но `route_after_static` в него не ведёт, а
+      `finalize_node` даёт `needs_manual_review` + warning «sandbox
+      disabled: script was not executed»; `done` без запуска НЕ ставится.
+    ВСЕГО полей `Settings`: 18 (17 прежних + `SANDBOX_ENABLED`).
+  * НОВАЯ ПОДКОМАНДА `models` (`app/agents/models.py` + `app/cli.py`):
+    `GET {BASE_URL}/models` — список ID, реально доступных ключу.
+    Коды возврата: 0 — запрос удался И оба ID из настроек в списке;
+    3 — нет ключа ИЛИ ID из настроек нет в списке (проверка «настройки =
+    реальность»); 5 — запрос не удался (сеть/HTTP/формат). Флаги:
+    `--grep` (фильтр только вывода; сверка идёт по ПОЛНОМУ списку) и
+    `--json` (`url`/`count`/`models`/`roles`/`grep`/`shown`/`ok`/
+    `error`).
+  * `doctor` при 502/503/«Модель недоступна» печатает подсказку
+    «список доступных ID: python -m app models (GET /models)»; при
+    404/NotFound — прежнюю «возможно, нужен суффикс /v1» (ветки
+    взаимоисключающие: 404 проверяется ПЕРВЫМ).
+  * Тесты этапа 9: `tests/test_models.py` (новый) + правки
+    test_cli/test_cli_build/test_config/test_graph/test_nodes/test_routes.
+    `cli_env` ВКЛЮЧАЕТ `FINAL_MANAGER_REVIEW=true` явно (сквозные CLI-тесты
+    проверяют ветку с вердиктом), а дефолт-экономия закреплена отдельным
+    `test_run_with_final_review_disabled_skips_manager`.
+  * ФАКТ приёмки 9.1 (без сети, без ключей): содержимое тестов этапа 9
+    даёт `943 passed, 6 skipped` (1 live + 5 docker) — ожидание совпало.
+    ОДНАКО в рабочем дереве `tests/test_cli.py` НЕ ПАРСИТСЯ: первые байты
+    файла — `d0 a1 20 d0 a1` (= «С С») перед `22 22 22` ("""), то есть в
+    строке 1 пять лишних байт (в HEAD та же строка без них), из-за
+    чего `python -m pytest` падает на сборке
+    (`Interrupted: 1 error during collection`, 871 passed, 6 skipped,
+    1 error) и ruff/mypy дают invalid-syntax. Логика тестов не задета.
+    НЕ исправлено (правило этапа: tests/** не менять) — файл нужно
+    починить отдельным решением пользователя.
 
 ## Решения этапа 8 (приняты)
 - `prune` удаляет ЧЕКПОИНТЫ, потом строку журнала (`delete_thread` ->
@@ -723,10 +808,16 @@ P1–P9), bca6756 ("stage 3", инструменты и политика), 9cc35
 1a51168 ("stage 5"), 32aa030 ("stage 6"), fe9f419 ("stage 7" —
 этап 7 + 7-FIX + 7-FIX-2), 308f914 ("stage 8"), 0c5af90 ("hotfix: doctor
 empty-content, blocked on reasoning truncation, run_id prefix, entrypoint
-strip" — 11 файлов, 642 insertions/37 deletions; было 903 passed, 6 skipped).
-stage 8 — коммитит пользователь (после приёмки). До коммита этап 8 живёт
-в рабочем дереве: app/cli.py, app/storage/runs.py, README, HANDOFF,
-тесты, удалённые app/tools/shell.py и tests/test_shell.py.
+strip" — 11 файлов, 642 insertions/37 deletions; было 903 passed, 6 skipped),
+9f2f02f ("docs: record decision (в) for read-only /work, entrypoint fix,
+doctor empty-content").
+**Этап 9 — ЖДЁТ КОММИТА (коммит выполняет пользователь).** До коммита в
+рабочем дереве: `app/agents/models.py` (новый), `tests/test_models.py`
+(новый), `app/cli.py`, `app/graph/builder.py`, `app/graph/nodes.py`,
+`app/graph/routes.py`, `config.py`, `.env.example`, `README.md`,
+`docs/HANDOFF.md` и правки test_cli/test_cli_build/test_config/test_graph/
+test_nodes/test_routes. Новых файлов в корне и `workspace/_fix_*` в дереве
+НЕТ (проверено `git status --porcelain --untracked-files=all`).
 
 ## Проверено по langgraph 1.2.20 (импорт/inspect, без кода)
 a) StateGraph(RunState) собирается: get_type_hints не падает (Annotated-
@@ -818,8 +909,10 @@ g) Эмпирика худшего прогона (4B-2, реальный гра
   (сентинел `_Unset`, без `object`) — сделано.
 
 ## Правила работы
-- Работа по этапам: этапы 0–8 СДЕЛАНЫ; коммит stage 8 выполняет
-  пользователь. Дальше — только по новому ТЗ.
+- Работа по этапам: этапы 0–8 закоммичены; этап 9 — код в рабочем дереве,
+  коммит выполняет пользователь. Остаток: починить первые байты
+  `tests/test_cli.py` (решение пользователя) — без этого полный прогон
+  падает на сборке. Дальше — только по новому ТЗ.
 - Тесты без сети и ключей; реальный API не вызывать. Docker-тесты — только
   явно: `$env:SANDBOX_TEST_IMAGE="python:3.12-slim"; pytest -m docker -rs`;
   без `SANDBOX_TEST_IMAGE` они честно skipped (не падают).
