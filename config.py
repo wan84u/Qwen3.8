@@ -110,9 +110,12 @@ class Settings(BaseModel):
     #   moonshotai/kimi-k3
     MANAGER_MODEL: str = "claude-sonnet-5.5"
     # Дешёвая модель: написание/правка кода, вызовы инструментов.
-    # То же: фактическим вызовом не проверялась; выбор рабочей модели
-    # будет по результатам golden-тестов.
-    WORKER_MODEL: str = "google/gemini-3.8-flash"
+    # ЭТАП 9.4: прежний дефолт google/gemini-3.8-flash В КАТАЛОГЕ КЛЮЧА
+    # ОТСУТСТВОВАЛ (проверено `python -m app models`) — заменён на
+    # deepseek-v4.1-flash-1017: дешёвая, проверена живым вызовом (live-922
+    # done), подходит на роль Рабочего. Каталог ключа — только через
+    # `python -m app models` (ID перечислены в .env.example).
+    WORKER_MODEL: str = "deepseek-v4.1-flash-1017"
     TEMPERATURE: float = Field(default=0.2, ge=0.0, le=2.0)
     REQUEST_TIMEOUT_SECONDS: float = Field(default=120.0, gt=0.0)
     # Режим структурированного вывода менеджера (см. StructuredOutputMode).

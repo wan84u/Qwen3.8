@@ -41,8 +41,11 @@ _PROJECT_ENV_NAMES: tuple[str, ...] = (
 # Единственное место в тестах, где сверяются конкретные имена моделей.
 # Остальные тесты не зависят от имён (проверяют только непустые строки).
 # При смене дефолтов в config меняется только эта пара констант.
+# WORKER_MODEL (этап 9.4): дефолт google/gemini-3.8-flash В КАТАЛОГЕ
+# КЛЮЧА ОТСУТСТВОВАЛ — заменён на deepseek-v4.1-flash-1017 (дешёвая,
+# проверена живым вызовом live-922; каталог — `python -m app models`).
 _DEFAULT_MANAGER_MODEL = "claude-sonnet-5.5"
-_DEFAULT_WORKER_MODEL = "google/gemini-3.8-flash"
+_DEFAULT_WORKER_MODEL = "deepseek-v4.1-flash-1017"
 
 
 def _build() -> config.Settings:
