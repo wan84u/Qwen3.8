@@ -140,6 +140,76 @@ ruff check / ruff format --check / mypy (strict) чисто.
 - ФАЙЛ `tests/test_cli.py` НЕ правился: правило этапа — `tests/**`
   только доклад о расхождении. Починка — отдельное решение пользователя.
 
+## Живой прогон live-922 (факт; этап 9.2)
+ВТОРОЙ живой прогон пользователя, ПЕРВЫЙ ЗА ВСЮ ИСТОРИЮ ПРОЕКТА со
+статусом `done`.
+- Задача: «Напиши на Python файл main.py, который вычисляет и печатает
+  сумму чисел от 1 до 100 и завершается с кодом 0. Скрипт сохрани через
+  write_file. Других файлов не создавай.»
+- Результат (проверенный): status=done, revision_count=0;
+  test_results: static_check passed attempt 1, sandbox passed attempt 1
+  (Docker отработал, скрипт РЕАЛЬНО исполнен); artifacts: main.py,
+  249 байт; policy_reason: normal_execution + risk_class=local_write,
+  без review; budget: manager_calls 2, worker_calls 5, tool_calls 4,
+  input_tokens 8169, output_tokens 1232.
+- ДОКАЗЫВАЕТ (1): полный конвейер `write_file -> static_check ->
+  sandbox -> done` РАБОТАЕТ end-to-end, включая реальный Docker-прогон.
+- ДОКАЗЫВАЕТ (2): `final_review` ФАКТИЧЕСКИ выполнился (manager_calls 2,
+  final_verdict заполнен), ХОТЯ дефолт `config.py` теперь False. ПРИЧИНА:
+  `.env` содержит `FINAL_MANAGER_REVIEW=true` и перекрывает дефолт
+  (env > .env > поле модели). ДЕФОЛТ поменялся, фактическая настройка —
+  нет. ОТКРЫТЫЙ ПУНКТ (решение пользователя): либо поставить false в
+  .env, либо оставить true осознанно (тогда .env — источник правды, а
+  дефолт в config.py — только для окружений без .env).
+
+### ФАКТИЧЕСКИЕ НАСТРОЙКИ ПОЛЬЗОВАТЕЛЯ (9.2-FIX; показан локальный .env)
+ПРИОРИТЕТ: env > .env > дефолты `config.py`. Новые дефолты этапа 9
+(`FINAL_MANAGER_REVIEW=false`, `MAX_TOOL_ITERATIONS=4`) у пользователя
+ФАКТИЧЕСКИ НЕ ДЕЙСТВУЮТ — их перекрывает .env. Это не баг, а штатный
+приоритет; при чтении HANDOFF считаться с фактическими числами:
+- `FINAL_MANAGER_REVIEW=true` (дефолт false перекрыт) — поэтому
+  final_review реально вызывался (live-922, manager_calls 2);
+- `MAX_TOOL_ITERATIONS=8` (дефолт 4 перекрыт) — фактический лимит Рабочего;
+- `WORKER_MODEL=deepseek-v4.1-flash-1017` (дефолт
+  `google/gemini-3.8-flash` перекрыт — модель реально работает через
+  прокси; дефолт в config.py менять НЕЛЬЗЯ без нового решения);
+- `BASE_URL=https://gw.plusvibeapi.ru/v1`, `MANAGER_MODEL=
+  claude-sonnet-5.5`, `TEMPERATURE=0.2`,
+  `REQUEST_TIMEOUT_SECONDS=120`, `STRUCTURED_OUTPUT_MODE=json`,
+  `HUMAN_REVIEW_ENABLED=false`, `MAX_REVISIONS=3`,
+  `SANDBOX_TIMEOUT_SECONDS=30`, `SANDBOX_MEMORY_LIMIT=512m`,
+  `SANDBOX_CPU_LIMIT=1.0`, `SANDBOX_IMAGE=python:3.12-slim`,
+  `WORK_DIR=workspace`, `RUNS_DB_PATH=runs.db`;
+- `SANDBOX_ENABLED` в .env ОТСУТСТВУЕТ — действует дефолт True.
+Следствие: ДЕФОЛТЫ ЭТАПА 9 ПРОВЕРЕНЫ ТЕСТАМИ, НО НА РЕАЛЬНЫХ ПРОГОНАХ
+НЕ НАБЛЮДАЛИСЬ (кроме SANDBOX_ENABLED).
+- ДОКАЗЫВАЕТ (3, ИСПРАВЛЕНО 9.2-FIX): в .env стоит `MAX_TOOL_ITERATIONS=8`
+  (перекрывает дефолт 4), т.е. фактический лимит — 8. tool_calls=4 — Рабочий
+  остановился САМ, потолок НЕ достигнут. Лишние итерации — его собственное
+  решение искать run_python, а НЕ принудительный обрыв лимитом. Формулировка
+  «упёрся в лимит 4» из первого дополнения НЕВЕРНА — удалена.
+  Подтверждает задачу 3 (правка промпта Рабочего: исполнение кода делает
+  sandbox_node, у Рабочего его нет).
+- ДОКАЗЫВАЕТ (4): третья выдумка менеджера ПОДРЯД:
+  suggested_tools = ["write_file", "run_python"] (прежде:
+  ["text_editor", "shell", "filesystem"] и ["python"]). Статное
+  поведение (tools_node отклоняет неизвестный инструмент как ToolMessage),
+  но подтверждает задачу 2 (правка промпта менеджера: предлагать ТОЛЬКО
+  инструменты реального реестра).
+
+### Сравнение цены живых прогонов (экономия токенов)
+| Прогон | Итог | manager | worker | tool | in_tokens | out_tokens |
+|---|---|---|---|---|---|---|
+| `a24f2cf0` | needs_manual_review, 2 ревизии | 2 | 17 | 23 | 44128 | 9909 |
+| `live-921` | BLOCKED (невыполнимое ТЗ) | 1 | 1 | 0 | 1619 | 994 |
+| `live-922` | **done**, 1 попытка | 2 | 5 | 4 | 8169 | 1232 |
+
+Вывод: понятная выполнимая задача + сработавшие подсказки hotfix = в
+~5 раз меньше токенов на прогон, чем первый (44128 -> 8169 input), при
+ПОЛНОМ цикле (включая реальный Docker-запуск скрипта). Первый прогон
+оставил бы след даже при исправимом ТЗ: циклическая перезапись одного
+файла съела бы лимит итераций.
+
 ## Цель
 Мультиагент на LangGraph: Менеджер (дорогая модель, без tools) планирует,
 классифицирует риск и делает один final_review; Рабочий (дешёвая модель,
@@ -153,9 +223,11 @@ bind_tools только у него) исполняет. Human review опцио
 - Модели по умолчанию: MANAGER_MODEL=claude-sonnet-5.5,
   WORKER_MODEL=google/gemini-3.8-flash. Имена СВЕРЕНЫ с каталогом ключа
   (этап 9, `python -m app models`): claude-sonnet-5.5 в каталоге ЕСТЬ,
-  его 502 — сбой канала, а не имени. ФАКТ: менеджер ВРЕМЕННО на
-  deepseek-v4.1-flash-1017 из-за этого 502 (см. «Открытые пункты» и
-  «Живая проверка API (факт)»).
+  его 502 — сбой канала, а не имени. ФАКТ (9.2-FIX, показан .env):
+  менеджер ВРЕМЕННО на deepseek-v4.1-flash-1017 не «из-за 502», а
+  ЯВНО: `WORKER_MODEL=deepseek-v4.1-flash-1017` в .env; дефолт
+  `google/gemini-3.8-flash` в каталоге ключа ОТСУТСТВУЕТ (см.
+  «Фактические настройки» и открытый пункт 12).
 - Пауза: статический interrupt_before + условное ребро; динамический
   interrupt() не используем. Resume через update_state + invoke(None);
   сигнатуры проверить по установленной версии (langgraph 1.2.20) до этапа 5.
@@ -375,6 +447,10 @@ bind_tools только у него) исполняет. Human review опцио
     awaiting_review ловятся тестами (см. отчёт этапа 8).
 - Этап 9 (экономия токенов, команда `models`, `SANDBOX_ENABLED`): КОД В
   РАБОЧЕМ ДЕРЕВЕ, ЖДЁТ КОММИТА (коммит выполняет пользователь).
+  * ПРАВКИ 9.2 (промпты, без кода): см. «Живой прогон live-922» —
+    MANAGER_SYSTEM_PROMPT: предлагать ТОЛЬКО инструменты реального
+    реестра; WORKER_SYSTEM_PROMPT: у Рабочего НЕТ исполнения кода, его
+    делает sandbox_node (ЗАДАЧА 3 — устранить попытки самозапуска).
   * НОВЫЕ ДЕФОЛТЫ (`config.py`, `Settings`):
     - `FINAL_MANAGER_REVIEW = False` (было True): `final_review` в `done`
       НЕ вызывается, `manager_calls` за прогон = 1 (только план), в
@@ -791,12 +867,32 @@ langchain-core 1.7.6, pydantic 2.14)
    без НОВОГО решения): (а) writable-монтирование `/out`;
    (б) копия `work_dir` во временный каталог. Зафиксировано в README
    («Ограничения и известные остатки») — изоляция этапа 6 НЕ меняется.
-9. Наблюдение по тому же прогону (не правим): менеджер предложил
-   `suggested_tools = ["text_editor", "shell", "filesystem"]` — таких
-   инструментов в реестре нет. Это ШТАТНО: `tools_node` отклоняет
-   неизвестный инструмент как отказ (ToolMessage), но предложения
-   менеджера просят согласовать с реальным реестром (`read_file`,
-   `list_files`, `write_file`) — правка промпта менеджера, не кода.
+9. ЗАКРЫТО в 9.2 (правка промпта менеджера): было три подряд
+   предложенных несуществующих инструмента:
+   ["text_editor", "shell", "filesystem"], ["python"],
+   ["write_file", "run_python"] (live-922). Теперь MANAGER_SYSTEM_PROMPT
+   требует предлагать ТОЛЬКО из реального реестра (read_file / list_files /
+   write_file — см. app/tools/defaults.py; заглушка удалена в этапе 8).
+   Проверить по следующему живому прогону.
+10. ОТКРЫТЫЙ ПУНКТ 9.2 (решение пользователя): в .env стоит
+   `FINAL_MANAGER_REVIEW=true` и перекрывает новый дефолт False — поэтому
+   final_review РЕАЛЬНО вызывался (manager_calls 2, final_verdict
+   заполнен), т.е. дефолт в config.py НЕ влияет на реальные прогоны с
+   этим .env. Либо пользователь ставит false в .env (экономия), либо
+   оставляет true осознанно.
+11. ИСПРАВЛЕНО В 9.2-FIX (факт показанного .env): ФАКТИЧЕСКИЙ лимит
+   `MAX_TOOL_ITERATIONS` у пользователя — 8 (в .env стоит 8; дефолт 4
+   не действует), а в live-921 manager_calls=1 объясняется НЕ дефолтом,
+   а логикой этапа 4 (finalize_node не зовёт менеджера при непустых
+   errors). Старая запись «tool_calls=4 ровно при лимите 4» — УДАЛЕНА:
+   в live-922 Рабочий остановился сам при фактическом лимите 8.
+12. КАТАЛОГ МОДЕЛЕЙ КЛЮЧА (проверено `python -m app models`, 9.2-FIX —
+   закрытый перечень): anthropic/claude-sonnet-5.5, claude-sonnet-5.5,
+   deepseek-v4-flash-0731:free, deepseek-v4-pro-0813,
+   deepseek-v4.1-flash, deepseek-v4.1-flash-1017, glm-5.3-flash:free,
+   glm-5.4. НЕТ в каталоге (ранее числившиеся кандидатами):
+   deepseek/deepseek-v4-flash-0731, qwen/qwen3.8-max, qwen3.8-27b,
+   moonshotai/kimi-k3, google/gemini-3.8-flash. .env.example обновлён.
 
 ## Git-факты (проверено: git log)
 Коммиты: 9f72f34 ("stage 0", содержит .env.example/app+tests __init__),
