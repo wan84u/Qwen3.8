@@ -217,6 +217,9 @@ def test_one_rework_then_success(tmp_path: Path) -> None:
     """Первая попытка даёт ошибку static, вторая — успех; messages сбрасывались."""
     manager_model = ScriptedChatModel(scripted=[_plan_json(), _verdict(True)])
     # Попытка 1: пишет файл с запрещённым импортом. Попытка 2 (rework): чинит.
+    # ЭТАП 10.1: оба write идут в ОДНУ рабочую директорию прогона, поэтому
+    # артефакт после rework остаётся ОДИН на путь (modified, обновлённый sha256):
+    # mismatch не даёт ложных ошибок на второй попытке.
     worker_model = ScriptedChatModel(
         scripted=[
             ai("", tool_calls=[_write_call("import socket\n")]),
@@ -243,6 +246,15 @@ def test_one_rework_then_success(tmp_path: Path) -> None:
     # Ленты прошлой попытки в rework-промпте нет (messages сброшены).
     assert not any(isinstance(m, ToolMessage) for m in rework_messages)
     assert len(rework_messages) == 2, "system + rework-user, без истории"
+    # ЭТАП 10.1: редьюсер artifacts копит обе записи (created + modified),
+    # но ПОСЛЕДНЯЯ имеет action modified и sha256 фактического содержимого;
+    # сверка хешей в static_check/sandbox работает по последней записи —
+    # иначе rework был бы невозможен (нашёл бы mismatch старой записи).
+    assert [a.path for a in state["artifacts"]] == ["main.py", "main.py"]
+    assert state["artifacts"][0].action == "created"
+    [latest] = state["artifacts"][-1:]
+    assert latest.action == "modified"
+    assert latest.sha256 is not None
 
 
 # ---------------------------------------------------------------------------

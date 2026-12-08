@@ -24,6 +24,7 @@ operator.add (копятся), ``messages`` — add_messages (узел возв�
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any, Literal, Protocol
@@ -183,14 +184,53 @@ def _write_target_exists(spec: ToolSpec, args: dict[str, Any]) -> bool:
 
 def _bytes_from_write_result(result: str) -> int | None:
     """Размер файла из JSON-ответа WriteFileTool ({"path": ..., "bytes": n})."""
+    value = _write_result_field(result, "bytes", int)
+    return value if isinstance(value, int) else None
+
+
+def _sha256_from_write_result(result: str) -> str | None:
+    """sha256 из JSON-ответа WriteFileTool (этап 10.1); None — поле отсутствует."""
+    value = _write_result_field(result, "sha256", str)
+    return value if isinstance(value, str) else None
+
+
+def _write_result_field(result: str, key: str, expected: type[int] | type[str]) -> int | str | None:
+    """Поле из JSON-ответа инструмента; None — ответ не JSON / поле не того типа."""
     try:
         data = json.loads(result)
     except (TypeError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
-    size = data.get("bytes")
-    return size if isinstance(size, int) and size >= 0 else None
+    value = data.get(key)
+    if expected is int and isinstance(value, int) and value >= 0:
+        return value
+    if expected is str and isinstance(value, str) and value:
+        return value
+    return None
+
+
+def _actual_sha256(work_dir: Path, path: str) -> str | None:
+    """Фактический sha256 файла в рабочей директории прогона (этап 10.1).
+
+    Путь проверяется тем же механизмом, что и инструменты
+    (``check_relative_path`` + resolve-страховка); symlink/выход за каталог —
+    None (проверка невозможна, вызывающий решает, что с этим делать).
+    """
+    try:
+        check_relative_path("artifact.hash", path)
+    except ValueError:
+        return None
+    try:
+        target = (work_dir / path).resolve()
+    except OSError:  # pragma: no cover - экзотическая ФС
+        return None
+    try:
+        if not target.is_relative_to(work_dir.resolve()) or not target.is_file():
+            return None
+        return hashlib.sha256(target.read_bytes()).hexdigest()
+    except OSError:
+        return None
 
 
 def _artifact_for_write(
@@ -201,11 +241,20 @@ def _artifact_for_write(
     existed: bool,
     known_paths: set[str],
 ) -> Artifact | None:
-    """Artifact за УСПЕШНУЮ запись файла; path — как его принял инструмент."""
+    """Artifact за УСПЕШНУЮ запись файла; path — как его принял инструмент.
+
+    Этап 10.1: sha256 приходит от WriteFileTool (хеш снимка содержимого в
+    момент записи). Если инструмент его не отдал — None + НЕ МОЛЧАТЬ:
+    вызывающий добавляет warning о невозможности проверки целостности.
+
+    Повторная запись того же пути: артефакт ОБНОВЛЯЕТСЯ (action=modified,
+    sha256 последней записи); ``known_paths`` здесь больше не блокирует —
+    он нужен только вызывающему, чтобы знать, какие пути уже учтены.
+    """
     if not isinstance(spec.tool, WriteFileTool):
         return None
     path = args.get("path")
-    if not isinstance(path, str) or path in known_paths:
+    if not isinstance(path, str):
         return None
     size = _bytes_from_write_result(result)
     if size is None:
@@ -214,9 +263,54 @@ def _artifact_for_write(
         check_relative_path("artifact.path", path)
     except ValueError:
         return None
-    action: ArtifactAction = "modified" if existed else "created"
-    # sha256 не вычисляем: у инструмента его нет, поле в state опционально.
-    return Artifact(path=path, action=action, size_bytes=size)
+    action: ArtifactAction = "modified" if existed or path in known_paths else "created"
+    return Artifact(
+        path=path, action=action, size_bytes=size, sha256=_sha256_from_write_result(result)
+    )
+
+
+def _latest_artifacts(artifacts: list[Artifact]) -> list[Artifact]:
+    """Последняя запись на каждый путь (этап 10.1).
+
+    ``artifacts`` копится через operator.add, поэтому при повторной записи
+    пути в списке остаются и старая, и новая записи. Для сверки хешей важна
+    только ПОСЛЕДНЯЯ (она отражает фактическое содержимое на диске).
+    """
+    latest: dict[str, Artifact] = {}
+    for artifact in artifacts:
+        latest[artifact.path] = artifact
+    return list(latest.values())
+
+
+def _hash_mismatch_error(path: str, recorded: str | None, actual: str | None) -> str:
+    """Единый текст ошибки расхождения хеша (формат зафиксирован тестами)."""
+    return (
+        f"{path}: content hash mismatch "
+        f"(recorded {recorded if recorded else 'none'}, actual {actual if actual else 'none'})"
+    )
+
+
+def _hash_mismatches(work_dir: Path, artifacts: list[Artifact], warnings: list[str]) -> list[str]:
+    """Сверка записанного и фактического sha256 (этап 10.1).
+
+    Артефакт с записанным хешем, который не удаётся проверить (файл исчез,
+    путь вне work_dir, symlink), также даёт mismatch — fail closed: проверки
+    должны работать с ТЕМ, что записали. Артефакты без записанного хеша
+    проверять нечем — это warning, а не ошибка.
+    """
+    errors: list[str] = []
+    for artifact in artifacts:
+        if artifact.sha256 is None:
+            warning = (
+                f"{artifact.path}: artifact has no recorded sha256; content integrity not verified"
+            )
+            if warning not in warnings:
+                warnings.append(warning)
+            continue
+        actual = _actual_sha256(work_dir, artifact.path)
+        if actual != artifact.sha256:
+            errors.append(_hash_mismatch_error(artifact.path, artifact.sha256, actual))
+    return errors
 
 
 def _action_type(state: RunState) -> CriticalActionType | None:
@@ -485,8 +579,21 @@ def make_tools_node(registry: ToolRegistry) -> NodeFn:
                 spec, args, text, existed=existed, known_paths=known_paths
             )
             if artifact is not None:
+                # ЭТАП 10.1: повторная запись того же пути В ОДНОМ вызове узла —
+                # артефакт на путь остаётся ОДИН (заменяем на месте).
+                replaced = False
+                for index, existing in enumerate(artifacts):
+                    if existing.path == artifact.path:
+                        artifacts[index] = artifact
+                        replaced = True
+                        break
+                if not replaced:
+                    artifacts.append(artifact)
                 known_paths.add(artifact.path)
-                artifacts.append(artifact)
+                # ЭТАП 10.2: ВТОРОГО ToolMessage на тот же tool_call_id быть не
+                # должно (контракт langchain: один ответ на один вызов).
+                # Предупреждение о неполном хеше даёт static_check
+                # («no recorded sha256»), и оно попадает в state['warnings'].
 
         update: NodeUpdate = {
             "messages": tool_messages,
@@ -529,17 +636,33 @@ def make_static_check_node(
     """
 
     def static_check_node(state: RunState) -> NodeUpdate:
-        paths = unique_artifact_paths(list(state.get("artifacts") or []))
+        artifacts = _latest_artifacts(list(state.get("artifacts") or []))
+        paths = unique_artifact_paths(artifacts)
         expected = _expected_artifacts(state)
         errors = check_scripts(work_dir, paths, expected)
+        # Этап 10.1: проверяем, что на диске именно ТО, что записал Рабочий,
+        # ДО основной проверки. Несовпадение -> errors -> rework по обычному
+        # маршруту (route_after_static).
+        hash_warnings: list[str] = []
+        errors = [*errors, *_hash_mismatches(work_dir, artifacts, hash_warnings)]
         if not any(_is_python(p) for p in [*paths, *expected]):
             errors = [*errors, NO_PYTHON_SCRIPT_ERROR]
         update: NodeUpdate = {
             "errors": errors,
             "test_results": [_check_result("static_check", "static", not errors, state, errors)],
         }
-        # Warnings: tool-cap и выключенная песочница (_static_check_warnings).
-        update["warnings"] = _static_check_warnings(state, max_tool_iterations, sandbox_enabled)
+        # Warnings: tool-cap, выключенная песочница, артефакты без хеша.
+        # НЕ дублируем те, что уже есть в state (узел возвращает частичное
+        # обновление; редьюсер operator.add сложит дубли).
+        existing = set(state.get("warnings") or [])
+        update["warnings"] = [
+            w
+            for w in [
+                *_static_check_warnings(state, max_tool_iterations, sandbox_enabled),
+                *hash_warnings,
+            ]
+            if w not in existing
+        ]
         return update
 
     return static_check_node
@@ -554,9 +677,10 @@ def make_sandbox_node(runner: SandboxRunner, work_dir: Path, timeout_seconds: in
     """Узел прогона в песочнице: fail closed при любом сбое раннера."""
 
     def sandbox_node(state: RunState) -> NodeUpdate:
+        artifacts = _latest_artifacts(list(state.get("artifacts") or []))
         entrypoint = _first_python(_expected_artifacts(state))
         if entrypoint is None:
-            entrypoint = _first_python(unique_artifact_paths(list(state.get("artifacts") or [])))
+            entrypoint = _first_python(unique_artifact_paths(artifacts))
         if entrypoint is None:
             # Ветки БЕЗ запуска: CheckResult не добавляется (проверки не было).
             return {"errors": [NO_PYTHON_SCRIPT_ERROR]}
@@ -564,6 +688,23 @@ def make_sandbox_node(runner: SandboxRunner, work_dir: Path, timeout_seconds: in
             check_relative_path("sandbox.entrypoint", entrypoint)
         except ValueError as exc:
             return {"errors": [f"{entrypoint}: invalid path: {exc}"]}
+        # Этап 10.1: «запускаем именно то, что записали» — сверка хешей ДО
+        # runner.run. Несовпадение -> запуск НЕ выполняется, CheckResult
+        # (kind=sandbox, passed=False), статус needs_manual_review (fail closed).
+        # ЭТАП 10.2: в update отдаём ТОЛЬКО НОВЫЕ warnings. Копия
+        # state['warnings'] была ошибкой: редьюсер operator.add сложил бы её
+        # с уже имеющимся списком и каждый warning задвоился бы. Фильтр —
+        # тот же, что в static_check_node.
+        existing = set(state.get("warnings") or [])
+        new_warnings: list[str] = []
+        mismatches = _hash_mismatches(work_dir, artifacts, new_warnings)
+        if mismatches:
+            return {
+                "status": "needs_manual_review",
+                "errors": mismatches,
+                "warnings": [w for w in new_warnings if w not in existing],
+                "test_results": [_check_result("sandbox", "sandbox", False, state, mismatches)],
+            }
         try:
             result = runner.run(
                 work_dir=work_dir, entrypoint=entrypoint, timeout_seconds=timeout_seconds

@@ -41,6 +41,31 @@ def test_write_creates_subdirs_and_returns_size(work_dir: Path) -> None:
     assert (work_dir / "sub" / "dir" / "file.txt").read_text() == "hello"
 
 
+# ---------------------------------------------------------------------------
+# ЭТАП 10.1: sha256 артефакта
+# ---------------------------------------------------------------------------
+
+
+def test_write_returns_sha256_of_content(work_dir: Path) -> None:
+    """write_file возвращает sha256 от ТОГО ЖЕ содержимого, что записал (10.1)."""
+    import hashlib
+
+    tool = WriteFileTool(work_dir=work_dir)
+    out = json.loads(tool.invoke({"path": "main.py", "content": "print(1)\n"}))
+    assert out["sha256"] == hashlib.sha256(b"print(1)\n").hexdigest()
+
+
+def test_write_sha256_differs_for_different_content(work_dir: Path) -> None:
+    """Разное содержимое — разные хеши; повторная запись обновляет хеш (10.1)."""
+    import hashlib
+
+    tool = WriteFileTool(work_dir=work_dir)
+    first = json.loads(tool.invoke({"path": "a.py", "content": "one"}))
+    second = json.loads(tool.invoke({"path": "a.py", "content": "two"}))
+    assert first["sha256"] != second["sha256"]
+    assert second["sha256"] == hashlib.sha256(b"two").hexdigest()
+
+
 def test_read_returns_content(work_dir: Path) -> None:
     (work_dir / "a.txt").write_text("привет", encoding="utf-8")
     out = json.loads(ReadFileTool(work_dir=work_dir).invoke({"path": "a.txt"}))

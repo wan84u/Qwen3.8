@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -113,10 +114,18 @@ class _FakeFactory:
         return self.worker_model
 
     def __call__(
-        self, settings: config.Settings, *, db_path: Path, human_review: bool
+        self,
+        settings: config.Settings,
+        *,
+        db_path: Path,
+        human_review: bool,
+        work_dir: Path,
     ) -> tuple[CompiledStateGraph[Any, Any, Any, Any], BaseCheckpointSaver[Any]]:
         self.calls.append({"db_path": db_path, "human_review": human_review})
-        registry = build_default_registry(settings.WORK_DIR)
+        # ЭТАП 10.2: work_dir — ОБЯЗАТЕЛЬНЫЙ (без None и без отката на
+        # settings.WORK_DIR): прогон всегда работает в WORK_DIR/<run_id>.
+        self.calls[-1]["work_dir"] = work_dir
+        registry = build_default_registry(work_dir)
         compiled = build_graph(
             manager=ManagerAgent(self._manager()),
             worker=WorkerAgent(self._worker(), registry.all()),
@@ -124,7 +133,7 @@ class _FakeFactory:
             runner=FakeSandboxRunner(
                 result=SandboxResult(ok=True, exit_code=0, stdout="hi\n", stderr="")
             ),
-            work_dir=settings.WORK_DIR,
+            work_dir=work_dir,
             human_review_enabled=human_review,
             final_manager_review=settings.FINAL_MANAGER_REVIEW,
             max_revisions=settings.MAX_REVISIONS,
@@ -725,13 +734,20 @@ class _SqliteFactory(_FakeFactory):
     """
 
     def __call__(
-        self, settings: config.Settings, *, db_path: Path, human_review: bool
+        self,
+        settings: config.Settings,
+        *,
+        db_path: Path,
+        human_review: bool,
+        work_dir: Path,
     ) -> tuple[CompiledStateGraph[Any, Any, Any, Any], BaseCheckpointSaver[Any]]:
         import app.cli as cli_module
 
         self.calls.append({"db_path": db_path, "human_review": human_review})
+        # ЭТАП 10.2: work_dir обязателен (см. _FakeFactory).
+        self.calls[-1]["work_dir"] = work_dir
         saver = make_sqlite_checkpointer(cli_module._open_db(db_path))
-        registry = build_default_registry(settings.WORK_DIR)
+        registry = build_default_registry(work_dir)
         compiled = build_graph(
             manager=ManagerAgent(self._manager()),
             worker=WorkerAgent(self._worker(), registry.all()),
@@ -739,7 +755,7 @@ class _SqliteFactory(_FakeFactory):
             runner=FakeSandboxRunner(
                 result=SandboxResult(ok=True, exit_code=0, stdout="hi\n", stderr="")
             ),
-            work_dir=settings.WORK_DIR,
+            work_dir=work_dir,
             human_review_enabled=human_review,
             final_manager_review=settings.FINAL_MANAGER_REVIEW,
             max_revisions=settings.MAX_REVISIONS,
@@ -898,6 +914,316 @@ def test_prune_invalid_keep_returns_three(
     assert _record(db, "r-old") is not None
     assert main(["prune", "--keep", "-1", "--db", str(db)]) == 3
     assert _record(db, "r-old") is not None
+
+
+# ---------------------------------------------------------------------------
+# ЭТАП 10.1: валидация run_id и изоляция рабочей директории WORK_DIR/<run_id>
+# ---------------------------------------------------------------------------
+
+
+def test_run_creates_and_uses_run_work_dir(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Рабочая директория прогона = WORK_DIR/<run_id> (решение (б))."""
+    factory = _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+
+    assert _run(db, "--task", "t", "--thread-id", "r-dir") == 0
+
+    expected = tmp_path / "work" / "r-dir"
+    assert expected.is_dir(), "каталог прогона создан явно до старта графа"
+    assert factory.calls[0]["work_dir"] == expected, "граф получил каталог прогона"
+
+
+def test_two_runs_use_different_dirs_and_both_artifacts_created(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Два прогона подряд: РАЗНЫЕ каталоги; в обоих action == "created"."""
+    for run_id in ("r-first", "r-second"):
+        _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+        assert _run(db, "--task", "t", "--thread-id", run_id) == 0
+        record = _record(db, run_id)
+        assert record is not None
+        artifacts = record.artifacts or []
+        assert len(artifacts) == 1
+        assert artifacts[0]["action"] == "created", (
+            f"{run_id}: изоляция каталогов — артефакт не чужой (10.1)"
+        )
+        assert artifacts[0]["sha256"] is not None, "sha256 заполнен из ответа инструмента"
+    assert (tmp_path / "work" / "r-first").is_dir()
+    assert (tmp_path / "work" / "r-second").is_dir()
+
+
+def test_run_generated_uuid4_run_id_passes_validation(
+    db: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Автоматический run_id (uuid4().hex) проходит валидацию этапа 10.1."""
+    import uuid as uuid_mod
+
+    factory = _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+
+    code = _run(db, "--task", "t")  # без --thread-id
+
+    assert code == 0
+    records = json.loads(_main_json_list(db))
+    [record] = records
+    run_id = record["run_id"]
+    assert len(run_id) == 32
+    # НАСТОЯЩИЙ assert (до 10.2 здесь стояло голое выражение-кортеж,
+    # которое ничего не проверяло): hex без дефисов совпадает с run_id.
+    assert uuid_mod.UUID(run_id).hex == run_id, "run_id — валидный hex uuid4"
+    assert factory.calls[0]["work_dir"].name == run_id, "каталог прогона = WORK_DIR/<run_id>"
+
+
+def _main_json_list(db: Path) -> str:
+    """(помощник) список прогонов через ``list --json`` (stdout как строка)."""
+    import contextlib
+    import io
+
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer):
+        assert main(["list", "--db", str(db), "--json"]) == 0
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("bad_id", "why"),
+    [
+        ("..", "родительский каталог"),
+        ("../x", "выход за WORK_DIR"),
+        ("A", "заглавные: коллизии Windows"),
+        ("x:", "двоеточие: NTFS streams"),
+        ("x.", "хвостовая точка"),
+        ("", "пустая строка"),
+        ("a" * 65, "длиннее 64 символов"),
+        ("con", "устройство Windows"),
+        ("nul", "устройство Windows"),
+        ("aux", "устройство Windows"),
+        ("com1", "устройство Windows"),
+        ("lpt1", "устройство Windows"),
+        ("con.txt", "устройство Windows с расширением"),
+    ],
+)
+def test_run_invalid_run_id_returns_three_and_creates_nothing(
+    db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    bad_id: str,
+    why: str,
+) -> None:
+    """Невалидный run_id -> код 3: каталог и запись журнала НЕ создаются."""
+    factory = _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+
+    code = _run(db, "--task", "t", "--thread-id", bad_id)
+
+    out = capsys.readouterr().out
+    assert code == 3, why
+    assert "недопустимый --thread-id" in out
+    assert "допустимы" in out, "сообщение содержит допустимый формат"
+    # ДО создания каталога и записи журнала: граф НЕ собирался вовсе.
+    assert factory.calls == [], "граф не должен собираться при невалидном run_id"
+    assert _record(db, bad_id) is None, "записи журнала нет"
+    # WORK_DIR либо не существует, либо ПУСТ: каталога прогона нет.
+    work_root = tmp_path / "work"
+    assert not work_root.exists() or list(work_root.iterdir()) == [], (
+        f"каталог прогона создан для {bad_id!r}"
+    )
+
+
+@pytest.mark.parametrize("good_id", ["r-1", "a.b_c-d", "0", "a" * 64])
+def test_run_id_is_valid_accepts_good_ids(good_id: str) -> None:
+    """Прямая проверка `_run_id_is_valid`: допустимые формы проходят."""
+    from app.cli import _run_id_is_valid
+
+    assert _run_id_is_valid(good_id) is True
+
+
+def test_run_id_is_valid_accepts_uuid4_hex() -> None:
+    """Автоматический run_id (uuid4().hex) — валиден по прямому вызову."""
+    import uuid as uuid_mod
+
+    from app.cli import _run_id_is_valid
+
+    for _ in range(20):
+        assert _run_id_is_valid(uuid_mod.uuid4().hex) is True
+
+
+def test_resume_uses_same_dir_and_does_not_clean_it(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """resume: каталог ТОТ ЖЕ, содержимое НЕ очищается (тест-страж)."""
+    factory = _paused_run(db, monkeypatch, "r-keep")
+    run_dir = tmp_path / "work" / "r-keep"
+    assert run_dir.is_dir()
+    sentinel = run_dir / "sentinel.txt"
+    sentinel.write_text("не удалять", encoding="utf-8")
+
+    code = main(["resume", "r-keep", "--approve", "--db", str(db)])
+
+    assert code == 0
+    assert factory.calls[-1]["work_dir"] == run_dir, "тот же каталог того же run_id"
+    assert sentinel.read_text(encoding="utf-8") == "не удалять", "resume НЕ очищает каталог"
+
+
+def test_resume_run_without_dir_returns_three_no_fallback(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Прогон без каталога WORK_DIR/<run_id> -> код 3, БЕЗ fallback на WORK_DIR."""
+    _paused_run(db, monkeypatch, "r-nodir")
+    shutil.rmtree(tmp_path / "work" / "r-nodir")
+    capsys.readouterr()
+
+    code = main(["resume", "r-nodir", "--approve", "--db", str(db)])
+
+    out = capsys.readouterr().out
+    assert code == 3
+    assert "каталог прогона отсутствует" in out
+    assert "до этапа 10" in out
+
+
+def test_show_list_do_not_print_absolute_paths(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """path в артефактах остаётся ОТНОСИТЕЛЬНЫМ: show/list не печатают абсолютные пути."""
+    _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+    assert _run(db, "--task", "t", "--thread-id", "r-relpath") == 0
+    capsys.readouterr()
+
+    assert main(["show", "r-relpath", "--db", str(db), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    [artifact] = payload["artifacts"]
+    assert artifact["path"] == "main.py", "path — относительный, без WORK_DIR"
+    assert str(tmp_path) not in json.dumps(payload), "абсолютных путей в карточке нет"
+
+
+# ---------------------------------------------------------------------------
+# ЭТАП 10.1: prune удаляет каталог прогона
+# ---------------------------------------------------------------------------
+
+
+def _sqlite_three_done(db: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for run_id in ("r-old", "r-new"):
+        _install(monkeypatch, _SqliteFactory(plan=NORMAL_PLAN))
+        assert _run(db, "--task", "t", "--thread-id", run_id) == 0
+
+
+def test_prune_deletes_run_directory(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """prune удаляет WORK_DIR/<run_id> вместе с записью журнала."""
+    _sqlite_three_done(db, monkeypatch)
+    old_dir = tmp_path / "work" / "r-old"
+    assert old_dir.is_dir()
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--db", str(db)]) == 0
+
+    assert not old_dir.exists(), "каталог удалён вместе с записью"
+    assert (tmp_path / "work" / "r-new").is_dir(), "свежий прогон не тронут"
+
+
+def test_prune_is_idempotent_for_missing_directory(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Нет каталога — НЕ ошибка (идемпотентность удаления каталога)."""
+    _sqlite_three_done(db, monkeypatch)
+    # Каталог r-old «потерян» вручную (или прогон создан до этапа 10).
+    shutil.rmtree(tmp_path / "work" / "r-old")
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--db", str(db)]) == 0
+
+    assert _record(db, "r-old") is None
+
+
+def test_prune_dry_run_does_not_delete_directory(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--dry-run НЕ удаляет каталог (и журнал)."""
+    _sqlite_three_done(db, monkeypatch)
+    old_dir = tmp_path / "work" / "r-old"
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--dry-run", "--db", str(db)]) == 0
+
+    assert old_dir.is_dir(), "dry-run каталог не трогает"
+    assert _record(db, "r-old") is not None
+
+
+def test_prune_json_dry_run_keeps_directory(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """--dry-run --json: runs считает, каталог остаётся."""
+    _sqlite_three_done(db, monkeypatch)
+    old_dir = tmp_path / "work" / "r-old"
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--dry-run", "--json", "--db", str(db)]) == 0
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True
+    assert old_dir.is_dir()
+
+
+def test_prune_skips_awaiting_review_directory(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Защищённый статус (awaiting_review): каталог НЕ удаляется."""
+    _install(monkeypatch, _FakeFactory(plan=PAID_PLAN))
+    assert _run(db, "--task", "t", "--thread-id", "r-wait", "--human-review") == 4
+    _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+    assert _run(db, "--task", "t", "--thread-id", "r-b") == 0
+    wait_dir = tmp_path / "work" / "r-wait"
+    assert wait_dir.is_dir()
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--db", str(db)]) == 0
+
+    assert wait_dir.is_dir(), "защищённый прогон: каталог на месте"
+    assert _record(db, "r-wait") is not None
+
+
+def test_prune_ignores_corrupted_run_id_in_journal(
+    db: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Испорченная запись журнала (run_id вне формата): каталог НЕ удаляется."""
+    # Прямая вставка «злой» строки в журнал (мимо CLI): имитация испорченной БД.
+    from app.state import initial_state as _initial
+    from app.storage import save_run as _save
+
+    conn = connect(db)
+    init_schema(conn)
+
+    state = _initial("t", human_review_enabled=False, run_id="EVIL/../x")
+    _save(conn, state)
+    conn.close()
+    # И одна обычная пара прогонов, чтобы r-old попал под prune.
+    _sqlite_three_done(db, monkeypatch)
+    # ДВА каталога-стража: вне WORK_DIR (выход через "..") и внутри WORK_DIR
+    # с именем испорченного run_id (если бы имя взялось как есть).
+    outside = tmp_path / "x"
+    outside.mkdir()
+    outside_file = outside / "guard.txt"
+    outside_file.write_text("вне WORK_DIR", encoding="utf-8")
+    inside = tmp_path / "work" / "EVIL"
+    inside.mkdir()
+    inside_file = inside / "guard.txt"
+    inside_file.write_text("внутри WORK_DIR", encoding="utf-8")
+    capsys.readouterr()
+
+    assert main(["prune", "--keep", "1", "--db", str(db)]) == 0
+
+    # Оба стража на месте: по испорченному имени не ходим по ФС.
+    assert outside_file.is_file(), "каталог ВНЕ WORK_DIR не должен быть затронут"
+    assert inside_file.is_file(), "каталог с именем испорченного run_id не должен удаляться"
+    assert (tmp_path / "work" / "r-new").is_dir()
+    # ФАКТ (проверено этим тестом): строка журнала с невалидным run_id
+    # УДАЛЯЕТСЯ — prune сносит её ДО валидации имени каталога
+    # (чекпоинты -> delete_run -> проверка имени -> удаление каталога).
+    assert _record(db, "EVIL/../x") is None
 
 
 # ---------------------------------------------------------------------------
@@ -1662,3 +1988,150 @@ def test_models_json_network_failure_returns_five(
     assert code == 5
     assert payload["ok"] is False
     assert "сеть недоступна" in payload["error"]
+
+
+# ---------------------------------------------------------------------------
+# ЭТАП 10.2: каталог прогона уже существует / уборка при отказе до save_run
+# ---------------------------------------------------------------------------
+
+
+def test_run_existing_run_dir_returns_three_and_keeps_content(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Каталог WORK_DIR/<run_id> уже есть -> код 3, содержимое НЕ трогается."""
+    factory = _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+    run_dir = tmp_path / "work" / "r-taken"
+    run_dir.mkdir(parents=True)
+    sentinel = run_dir / "old.txt"
+    sentinel.write_text("ostatok", encoding="utf-8")
+
+    code = _run(db, "--task", "t", "--thread-id", "r-taken")
+
+    out = capsys.readouterr().out
+    assert code == 3
+    assert "уже существует" in out
+    assert "удалите его вручную" in out
+    assert sentinel.read_text(encoding="utf-8") == "ostatok", "содержимое не тронуто"
+    assert factory.calls == [], "граф не собирается при занятом каталоге"
+    assert _record(db, "r-taken") is None, "записи журнала нет"
+
+
+def test_run_without_key_removes_created_dir(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Сбой ДО save_run (нет ключа) -> созданный каталог убран, журнала нет."""
+
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise MissingApiKeyError("PLUSVIBE_API_KEY is empty")
+
+    monkeypatch.setattr("app.cli._build_compiled", boom)
+
+    code = _run(db, "--task", "t", "--thread-id", "r-clean")
+
+    assert code == 3
+    assert not (tmp_path / "work" / "r-clean").exists(), "каталог убран за собой"
+    assert _record(db, "r-clean") is None
+
+
+def test_run_build_failure_removes_dir_and_propagates(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Любой другой сбой сборки -> каталог убран, исключение проброшено."""
+
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("build failed")
+
+    monkeypatch.setattr("app.cli._build_compiled", boom)
+
+    with pytest.raises(RuntimeError):
+        _run(db, "--task", "t", "--thread-id", "r-boom")
+
+    assert not (tmp_path / "work" / "r-boom").exists()
+    assert _record(db, "r-boom") is None
+
+
+def test_run_keeps_dir_after_save_run(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """После save_run каталог НЕ удаляется (его уберёт prune)."""
+    _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+
+    assert _run(db, "--task", "t", "--thread-id", "r-keep2") == 0
+
+    assert (tmp_path / "work" / "r-keep2").is_dir()
+    assert _record(db, "r-keep2") is not None
+
+
+def test_resume_invalid_run_id_in_journal_returns_three(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Испорченный run_id в журнале -> resume отказывает кодом 3, граф НЕ собран."""
+    from app.state import initial_state as _initial
+    from app.storage import save_run as _save
+
+    factory = _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+    conn = connect(db)
+    init_schema(conn)
+    state = _initial("t", human_review_enabled=True, run_id="EVIL/../x")
+    state["status"] = "awaiting_review"
+    _save(conn, state)
+    conn.close()
+    capsys.readouterr()
+
+    code = main(["resume", "EVIL/../x", "--approve", "--db", str(db)])
+
+    out = capsys.readouterr().out
+    assert code == 3
+    assert "недопустимый run_id в журнале" in out
+    assert factory.calls == [], "граф не должен собираться для испорченного run_id"
+
+
+def test_resume_upper_run_id_in_journal_returns_three(
+    db: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Заглавный run_id в журнале -> тот же отказ (код 3), граф не собран."""
+    from app.state import initial_state as _initial
+    from app.storage import save_run as _save
+
+    factory = _install(monkeypatch, _FakeFactory(plan=NORMAL_PLAN))
+    conn = connect(db)
+    init_schema(conn)
+    state = _initial("t", human_review_enabled=True, run_id="UPPER")
+    state["status"] = "awaiting_review"
+    _save(conn, state)
+    conn.close()
+    capsys.readouterr()
+
+    code = main(["resume", "UPPER", "--approve", "--db", str(db)])
+
+    assert code == 3
+    assert "недопустимый run_id в журнале" in capsys.readouterr().out
+    assert factory.calls == []
+
+
+def test_prune_warns_on_stderr_when_directory_not_removed(
+    db: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Сбой удаления каталога: предупреждение в stderr, код 0, stdout — чистый JSON."""
+    import shutil as shutil_mod
+
+    _sqlite_three_done(db, monkeypatch)
+    old_dir = tmp_path / "work" / "r-old"
+    assert old_dir.is_dir()
+    capsys.readouterr()
+
+    def fake_rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        # Ничего не удаляем: имитация занятого файла/нет прав.
+        return None
+
+    monkeypatch.setattr(shutil_mod, "rmtree", fake_rmtree)
+
+    assert main(["prune", "--keep", "1", "--db", str(db), "--json"]) == 0
+
+    captured = capsys.readouterr()
+    assert old_dir.is_dir(), "каталог остался (имитация сбоя)"
+    assert "не удалён" in captured.err, "предупреждение обязано попасть в stderr"
+    assert "удалите вручную" in captured.err
+    assert "не удалён" not in captured.out, "stdout остаётся чистым"
+    payload = json.loads(captured.out)  # stdout — валидный JSON
+    assert payload["runs"] == 1

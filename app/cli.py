@@ -39,6 +39,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import shutil
 import sqlite3
 import sys
 import uuid
@@ -107,6 +109,98 @@ _TASK_PREVIEW = 60
 #: Текст ошибки «режим resume выбран неверно» (код 3, ничего не меняем).
 _RESUME_MODE_ERROR = "resume требует РОВНО ОДИН режим: --approve, --reject или --feedback TEXT"
 
+#: Валидный run_id (ЭТАП 10.1): run_id становится ИМЕНЕМ КАТАЛОГА внутри
+#: WORK_DIR, поэтому: строчные буквы/цифры/`._-`, не длиннее 64, НЕ
+#: оканчивается точкой. Что это защищает:
+#: * ``..``/``/``/``\\``/абсолютные формы — не проходят (выход за WORK_DIR);
+#: * ``:`` — NTFS alternate streams и коллизии Windows;
+#: * заглавные и точка в конце — коллизии/регистронезависимость Windows;
+#: * длина > 64 — РАЗУМНАЯ ДЛИНА ПУТИ на Windows: WORK_DIR плюс 64 символа
+#:   укладываются в MAX_PATH (260) без длинных префиксов; про «резервные
+#:   имена» длина НИЧЕГО не говорит — они запрещены отдельно, см. ниже.
+_RUN_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+#: Зарезервированные имена устройств Windows (ЭТАП 10.2): каталог с таким
+#: именем создать нельзя — ФС отказывает или отдаёт ЧУЖОЕ устройство.
+#: Проверяется часть ДО первой точки в нижнем регистре: ``nul.txt`` тоже
+#: зарезервировано. Отказываем явно, не полагаясь на OSError от mkdir.
+_RESERVED_NAMES = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{n}" for n in range(1, 10)}
+    | {f"lpt{n}" for n in range(1, 10)}
+)
+
+
+def _run_id_is_valid(run_id: str) -> bool:
+    """run_id как имя каталога: regex, без хвостовой точки, не устройство Windows."""
+    if not _RUN_ID_RE.fullmatch(run_id) or run_id.endswith("."):
+        return False
+    return run_id.split(".", 1)[0] not in _RESERVED_NAMES
+
+
+def _run_dir(settings: config.Settings, run_id: str) -> Path:
+    """Каталог прогона: WORK_DIR/<run_id> (ЭТАП 10.1, решение (б))."""
+    return settings.WORK_DIR / run_id
+
+
+def _discard_run_dir(run_dir: Path, work_root: Path) -> None:
+    """Убрать каталог прогона, созданный ЭТИМ запуском (ЭТАП 10.2).
+
+    Вызывается только при отказе ДО ``save_run``: записи в журнале ещё нет,
+    прогона не существует, и оставленный каталог — мусор, из-за которого
+    повторный ``run`` с тем же ``--thread-id`` упрётся в «каталог уже
+    существует».
+
+    Удаляется ИМЕННО ``run_dir`` (не родители) и только внутри ``work_root``;
+    OSError подавляется: уборка НЕ должна подменять исходную ошибку. После
+    записи в журнал каталог НЕ удаляется — его уберёт prune.
+    """
+    try:
+        if not run_dir.is_dir():
+            return
+        if not run_dir.resolve().is_relative_to(work_root.resolve()):
+            return
+        shutil.rmtree(run_dir, ignore_errors=True)
+    except OSError:  # pragma: no cover - экзотическая ФС
+        pass
+
+
+def _remove_run_dir(run_dir: Path) -> None:
+    """Удалить каталог прогона в ``prune``, НЕ МОЛЧА при сбое (ЭТАП 10.2).
+
+    Раньше стояло ``rmtree(..., ignore_errors=True)``: ошибка ФС (занятый
+    файл, права) проглатывалась и человек видел «удалено прогонов: N»,
+    хотя каталог оставался. Теперь ошибки собираются, и если каталог
+    всё ещё существует — в STDERR печатается причина и совет удалить вручную.
+
+    ``prune`` при этом НЕ падает (код возврата не меняется), а stdout
+    остаётся чистым: при ``--json`` его парсят машиной, предупреждения
+    туда попасть не должны.
+
+    Коллбек выбирается по версии: ``onexc`` появился в Python 3.12, а проект
+    заявляет ``requires-python >= 3.11`` — на 3.11 используется ``onerror``
+    (сигнатура с ``exc_info``).
+    """
+    errors: list[str] = []
+
+    def _record(path: str, exc: BaseException) -> None:
+        errors.append(f"{path}: {exc}")
+
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(run_dir, onexc=lambda _f, path, exc: _record(path, exc))
+    else:  # pragma: no cover - проверено на 3.12, ветка для 3.11
+        shutil.rmtree(
+            run_dir,
+            onerror=lambda _f, path, exc_info: _record(path, exc_info[1]),
+        )
+    if run_dir.exists():
+        reason = "; ".join(errors) if errors else "каталог не пуст или занят"
+        print(
+            f"каталог {run_dir} не удалён: {reason}; удалите вручную",
+            file=sys.stderr,
+        )
+
+
 #: Открытые CLI соединения с БД: ОДНО на файл (ключ — resolved путь).
 #: Кэш, а не «открыть-закрыть в каждой функции», потому что соединение нужно
 #: жить столько же, сколько ``SqliteSaver``: чекпоинтер держит ссылку на conn
@@ -139,7 +233,11 @@ def _close_connections() -> None:
 
 
 def _build_compiled(
-    settings: config.Settings, *, db_path: Path, human_review: bool
+    settings: config.Settings,
+    *,
+    db_path: Path,
+    human_review: bool,
+    work_dir: Path,
 ) -> tuple[CompiledStateGraph[RunState, None, RunState, RunState], BaseCheckpointSaver[Any]]:
     """Собирает граф и SQLite-чекпоинтер — ЕДИНСТВЕННОЕ место сборки.
 
@@ -153,11 +251,16 @@ def _build_compiled(
     ПОРЯДОК ВАЖЕН: модели строятся ДО обращения к БД. ``build_chat_model``
     бросает :class:`MissingApiKeyError` до сети, и если бы соединение
     открывалось первым, на этом пути создавался бы лишний файл ``runs.db``.
+
+    ``work_dir`` (ЭТАП 10.1, с 10.2 — ОБЯЗАТЕЛЬНЫЙ): рабочая директория
+    ПРЕДУСТАНОВЛЕННОГО прогона (WORK_DIR/<run_id>). Значения по умолчанию
+    НЕТ и отката на ``settings.WORK_DIR`` НЕТ: прогон без своего каталога
+    нарушил бы изоляцию (решение (б) — этап 10.1).
     """
     manager = ManagerAgent(
         build_chat_model(settings, "manager"), mode=settings.STRUCTURED_OUTPUT_MODE
     )
-    registry = build_default_registry(settings.WORK_DIR)
+    registry = build_default_registry(work_dir)
     worker = WorkerAgent(build_chat_model(settings, "worker"), registry.all())
     runner = make_runner(
         settings.SANDBOX_IMAGE,
@@ -174,7 +277,7 @@ def _build_compiled(
         worker=worker,
         registry=registry,
         runner=runner,
-        work_dir=settings.WORK_DIR,
+        work_dir=work_dir,
         human_review_enabled=human_review,
         final_manager_review=settings.FINAL_MANAGER_REVIEW,
         max_revisions=settings.MAX_REVISIONS,
@@ -328,7 +431,21 @@ def _report_invoke_failure(
 def _cmd_run(args: argparse.Namespace, settings: config.Settings) -> int:
     db_path = Path(args.db)
     human_review = settings.HUMAN_REVIEW_ENABLED if args.human_review is None else args.human_review
-    thread_id = args.thread_id or uuid.uuid4().hex
+    # ЭТАП 10.1: флаг НЕ задан (None) -> uuid4; ПУСТАЯ строка НЕ подменяется
+    # сгенерированным идентификатором (раньше ``or`` её проглатывал) — она
+    # обязана уйти в валидацию и дать код 3, а не тихий чужой run_id.
+    thread_id = args.thread_id if args.thread_id is not None else uuid.uuid4().hex
+    # ЭТАП 10.1 (валидация run_id, ДО создания каталога и записи в журнал):
+    # run_id станет именем каталога внутри WORK_DIR — недопустимый формат
+    # может вывести каталог за WORK_DIR или дать коллизии Windows.
+    # Сгенерированный uuid4.hex тоже проходит проверку (см. тест).
+    if not _run_id_is_valid(thread_id):
+        print(
+            f"недопустимый --thread-id {thread_id!r}: допустимы строчные латинские "
+            "буквы, цифры, '.', '_', '-' (1..64 символа, начинается с буквы/цифры, "
+            "не оканчивается точкой) — run_id становится именем каталога внутри WORK_DIR"
+        )
+        return EXIT_CONFIG_ERROR
     # Занятый run_id — ДО сборки графа и ДО запуска: повторный run перезаписал
     # бы и строку журнала, и чекпоинты чужого прогона (run_id = thread_id).
     # Проверка смотрит на СУЩЕСТВУЮЩИЙ файл и ничего не создаёт — иначе
@@ -340,22 +457,45 @@ def _cmd_run(args: argparse.Namespace, settings: config.Settings) -> int:
         )
         return EXIT_CONFIG_ERROR
 
+    # ЭТАП 10.1 (решение (б)): рабочий каталог прогона = WORK_DIR/<run_id>.
+    # Создаётся ЯВНО до сборки графа; ошибка создания -> код 3, запись в
+    # журнал НЕ создаётся.
+    run_work_dir = _run_dir(settings, thread_id)
+    try:
+        run_work_dir.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        print(
+            f"каталог прогона уже существует: {run_work_dir} "
+            "(остаток прерванного прогона: удалите его вручную "
+            "или возьмите другой --thread-id)"
+        )
+        return EXIT_CONFIG_ERROR
+    except OSError as exc:
+        print(f"не удалось создать рабочий каталог {run_work_dir}: {exc}")
+        return EXIT_CONFIG_ERROR
+
     try:
         compiled, _checkpointer = _build_compiled(
-            settings, db_path=db_path, human_review=human_review
+            settings, db_path=db_path, human_review=human_review, work_dir=run_work_dir
         )
+        conn = _open_db(db_path)
+        # initial_state принимает run_id -> --thread-id и ключ журнала
+        # совпадают (run_id он же thread_id чекпоинтера; так же устроен RunState).
+        state = initial_state(args.task, human_review_enabled=human_review, run_id=thread_id)
+        save_run(conn, state)
     except MissingApiKeyError:
         # Pre-flight: ключа нет -> в сеть не идём вовсе. Docker заранее НЕ
         # проверяем: без ключа прогон не начнётся, а лишняя проверка среды
-        # только запутала бы диагностику.
+        # только запутала бы диагностику. Каталог убираем: прогона НЕТ.
+        _discard_run_dir(run_work_dir, settings.WORK_DIR)
         print("PLUSVIBE_API_KEY не задан")
         return EXIT_CONFIG_ERROR
-
-    conn = _open_db(db_path)
-    # initial_state принимает run_id -> --thread-id и ключ журнала совпадают
-    # (run_id он же thread_id чекпоинтера; так же устроен RunState).
-    state = initial_state(args.task, human_review_enabled=human_review, run_id=thread_id)
-    save_run(conn, state)
+    except BaseException:
+        # ЛЮБОЙ сбой ДО save_run (сборка графа, открытие БД): каталог создали
+        # МЫ, записи в журнале нет -> убираем за собой и пробрасываем ошибку
+        # дальше (прежнее поведение для неожиданных исключений сохранено).
+        _discard_run_dir(run_work_dir, settings.WORK_DIR)
+        raise
 
     graph_config = run_config(
         settings.MAX_REVISIONS, settings.MAX_TOOL_ITERATIONS, str(state["run_id"])
@@ -524,6 +664,16 @@ def _cmd_resume(args: argparse.Namespace, settings: config.Settings) -> int:
         return EXIT_CONFIG_ERROR
     # Дальше всё идёт по ПОЛНОМУ run_id: префикс был только вводом человека.
     run_id = record.run_id
+    # ЭТАП 10.2: run_id из ЗАПИСИ ЖУРНАЛА тоже проверяется — испорченная
+    # запись (ручная правка БД, старый прогон) не должна стать именем
+    # каталога, по которому мы ходим по ФС. Без fallback: только отказ.
+    if not _run_id_is_valid(run_id):
+        print(
+            f"недопустимый run_id в журнале: {run_id!r} "
+            "(ожидается формат: строчные латинские буквы, цифры, '.', '_', '-'; "
+            "1..64 символа, не оканчивается точкой, не имя устройства Windows)"
+        )
+        return EXIT_CONFIG_ERROR
     if record.status != AWAITING_REVIEW:
         print(
             f"прогон {run_id} не ждёт решения: status={record.status} "
@@ -531,11 +681,25 @@ def _cmd_resume(args: argparse.Namespace, settings: config.Settings) -> int:
         )
         return EXIT_CONFIG_ERROR
 
+    # ЭТАП 10.1: рабочий каталог восстанавливается из run_id прогона
+    # (НЕ из текущего ввода), НЕ очищается: артефакты, записанные до паузы,
+    # остаются на месте. Старый прогон без каталога (создан до этапа 10)
+    # -> явная ошибка код 3, БЕЗ fallback на корень WORK_DIR.
+    run_work_dir = _run_dir(settings, run_id)
+    if not run_work_dir.is_dir():
+        print(
+            f"каталог прогона отсутствует: {run_work_dir} "
+            "(прогон создан до этапа 10: перезапустите задачу новым прогоном run)"
+        )
+        return EXIT_CONFIG_ERROR
+
     try:
         # ВСЕГДА human_review_enabled=True: иначе interrupt_before не встанет,
         # snapshot.next окажется пустым, и submit_decision упадёт на «прогон не
         # ждёт решения» — продолжение сломается, хотя пауза была.
-        compiled, _checkpointer = _build_compiled(settings, db_path=db_path, human_review=True)
+        compiled, _checkpointer = _build_compiled(
+            settings, db_path=db_path, human_review=True, work_dir=run_work_dir
+        )
     except MissingApiKeyError:
         print("PLUSVIBE_API_KEY не задан")
         return EXIT_CONFIG_ERROR
@@ -584,6 +748,7 @@ def _cmd_prune(args: argparse.Namespace, _settings: config.Settings) -> int:
     # ровно один раз на каждый run_id), а такое поле только вводит в
     # заблуждение — его легко прочитать как число строк чекпоинтера.
     threads = 0
+    work_root = _settings.WORK_DIR
     if not args.dry_run and old:
         saver = make_sqlite_checkpointer(conn)
         for run_id in old:
@@ -595,6 +760,21 @@ def _cmd_prune(args: argparse.Namespace, _settings: config.Settings) -> int:
             threads += 1
             delete_run(conn, run_id)
             conn.commit()
+            # ЭТАП 10.1: каталог прогона WORK_DIR/<run_id> удаляется ПОСЛЕ
+            # успешного удаления чекпоинтов и записи журнала. Идемпотентно
+            # (нет каталога — не ошибка); run_id валидируется по тому же
+            # regex, что и при run: защита от испорченной записи журнала
+            # (нельзя rm -rf по произвольному имени).
+            if not _run_id_is_valid(run_id):
+                continue
+            run_dir = _run_dir(_settings, run_id)
+            try:
+                if run_dir.is_dir() and run_dir.resolve().is_relative_to(work_root.resolve()):
+                    _remove_run_dir(run_dir)
+            except OSError:
+                # Удаление каталога не влияет на корректность журнала; при
+                # сбое ФС каталог остаётся на ручную уборку (не роняем prune).
+                pass
     if args.json:
         _print_json(
             {

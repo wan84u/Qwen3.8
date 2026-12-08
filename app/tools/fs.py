@@ -19,6 +19,7 @@ NTFS-alternate streams); без управляющих символов (ord < 3
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -133,11 +134,15 @@ class WriteFileTool(BaseTool):
             raise ToolException(f"write_file: {path!r} is a directory, not a file")
         try:
             target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            # Хеш считаем от ТОГО ЖЕ содержимого, что пишем (этап 10.1):
+            # это снимок содержимого в момент записи, а не перечитывание файла.
+            data = content.encode("utf-8")
+            digest = hashlib.sha256(data).hexdigest()
+            target.write_bytes(data)
         except OSError as exc:
             raise ToolException(f"write_file: cannot write {path!r}: {exc}") from exc
         size = target.stat().st_size
-        return json.dumps({"path": path, "bytes": size}, ensure_ascii=False)
+        return json.dumps({"path": path, "bytes": size, "sha256": digest}, ensure_ascii=False)
 
 
 class ListFilesTool(BaseTool):

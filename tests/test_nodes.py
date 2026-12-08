@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
 import operator
 from pathlib import Path
@@ -679,8 +680,13 @@ def test_tools_artifact_modified_and_no_duplicates(tmp_path: Path) -> None:
     assert artifact.path == "a.py"
 
 
-def test_tools_no_artifact_for_known_path(tmp_path: Path) -> None:
-    """Путь, уже бывший в artifacts, вторично не добавляется (редьюсер не дедуплицирует)."""
+def test_tools_known_path_gives_modified_artifact(tmp_path: Path) -> None:
+    """Путь, уже известный из state, даёт ОДИН артефакт с action=modified.
+
+    Повторная запись того же пути не должна ни дублировать запись в
+    обновлении узла, ни создавать новый артефакт: сверка хешей берёт
+    ПОСЛЕДНЮЮ запись на путь (`_latest_artifacts`).
+    """
     write = WriteFileTool(work_dir=tmp_path)
     registry = _registry(("write_file", "local_write", write))
     known = Artifact(path="a.py", action="created", size_bytes=1)
@@ -690,7 +696,264 @@ def test_tools_no_artifact_for_known_path(tmp_path: Path) -> None:
     )
     update = nd.make_tools_node(registry)(state)
 
-    assert "artifacts" not in update
+    [artifact] = update["artifacts"]
+    assert artifact.action == "modified"
+    assert artifact.sha256 is not None
+    # Хеш соответствует фактическому содержимому файла (перезаписан).
+    assert artifact.sha256 == hashlib.sha256(b"x").hexdigest()
+
+
+def test_two_tools_calls_same_path_second_is_modified(tmp_path: Path) -> None:
+    """Два вызова tools_node подряд по ОДНОМУ пути (ЭТАП 10.2).
+
+    Артефакт первого вызова попадает в state (так его видит второй узел),
+    поэтому второй вызов обязан дать action="modified" и НОВЫЙ хеш, а не
+    второй action="created" (это была бы потеря информации о перезаписи).
+    """
+    write = WriteFileTool(work_dir=tmp_path)
+    registry = _registry(("write_file", "local_write", write))
+    node = nd.make_tools_node(registry)
+
+    first_state = _tools_state(
+        messages=[_ai_with_calls(_tool_call("write_file", {"path": "a.py", "content": "1"}, "c1"))]
+    )
+    first_update = node(first_state)
+    [first_artifact] = first_update["artifacts"]
+    assert first_artifact.action == "created"
+
+    second_state = _tools_state(
+        artifacts=list(first_update["artifacts"]),
+        messages=[_ai_with_calls(_tool_call("write_file", {"path": "a.py", "content": "2"}, "c2"))],
+    )
+    second_update = node(second_state)
+
+    [second_artifact] = second_update["artifacts"]
+    assert second_artifact.action == "modified"
+    assert second_artifact.sha256 == hashlib.sha256(b"2").hexdigest()
+    assert second_artifact.sha256 != first_artifact.sha256
+
+
+# ---------------------------------------------------------------------------
+# ЭТАП 10.1: sha256 артефактов
+# ---------------------------------------------------------------------------
+
+
+def test_tools_artifact_carries_sha256(tmp_path: Path) -> None:
+    """Artifact получает sha256 из ответа WriteFileTool (10.1)."""
+    write = WriteFileTool(work_dir=tmp_path)
+    registry = _registry(("write_file", "local_write", write))
+    state = _tools_state(
+        messages=[
+            _ai_with_calls(
+                _tool_call("write_file", {"path": "m.py", "content": "print(1)\n"}, "c1")
+            )
+        ]
+    )
+    update = nd.make_tools_node(registry)(state)
+
+    [artifact] = update["artifacts"]
+    assert artifact.sha256 == hashlib.sha256(b"print(1)\n").hexdigest()
+
+
+def test_static_hash_mismatch_goes_to_errors(tmp_path: Path) -> None:
+    """Несовпадение хеша -> errors с текстом формата 10.1 (rework по маршруту)."""
+    (tmp_path / "main.py").write_text("print(1)\n", encoding="utf-8")
+    good = hashlib.sha256(b"print(1)\n").hexdigest()
+    state = _state(
+        manager_plan=_plan(),
+        artifacts=[Artifact(path="main.py", action="created", size_bytes=9, sha256=good)],
+    )
+    # Файл перезаписан ПОСЛЕ записи артефакта: содержимое уже не то.
+    (tmp_path / "main.py").write_text("print(2)\n", encoding="utf-8")
+    update = nd.make_static_check_node(tmp_path, 8)(state)
+
+    assert any("content hash mismatch" in e for e in update["errors"])
+    assert "recorded" in update["errors"][0] and "actual" in update["errors"][0]
+    [check] = update["test_results"]
+    assert check.passed is False
+
+
+def test_static_matching_hash_is_clean(tmp_path: Path) -> None:
+    """Хеш совпадает -> ошибок нет (артефакт не отбрасывается зря)."""
+    content = "print(1)\n"
+    # write_bytes, а не write_text: write_text на Windows переводит \n ->
+    # \r\n, и содержимое файла перестало бы совпадать с хешем.
+    (tmp_path / "main.py").write_bytes(content.encode())
+    state = _state(
+        manager_plan=_plan(),
+        artifacts=[
+            Artifact(
+                path="main.py",
+                action="created",
+                size_bytes=len(content),
+                sha256=hashlib.sha256(content.encode()).hexdigest(),
+            )
+        ],
+    )
+    update = nd.make_static_check_node(tmp_path, 8)(state)
+
+    assert update["errors"] == []
+    assert update["warnings"] == []
+
+
+@pytest.mark.parametrize("expected", [["main.py"], []])
+def test_static_artifact_without_hash_warns_not_errors(tmp_path: Path, expected: list[str]) -> None:
+    """Артефакт без записанного хеша -> warning (не ошибка): проверять нечем.
+
+    Параметризация по `expected_artifacts` плана (ЭТАП 10.2: сюда влито
+    покрытие удалённого дубля `test_static_artifact_without_hash_warns_
+    via_mismatch_helper`): warning одинаков и когда путь есть в ожиданиях
+    плана, и когда ожиданий нет.
+    """
+    (tmp_path / "main.py").write_text("print(1)\n", encoding="utf-8")
+    state = _state(
+        manager_plan=_plan(expected_artifacts=expected),
+        artifacts=[Artifact(path="main.py", action="created", size_bytes=9)],
+    )
+    update = nd.make_static_check_node(tmp_path, 8)(state)
+
+    assert update["errors"] == []
+    assert any("no recorded sha256" in w for w in update["warnings"])
+
+
+def test_sandbox_hash_mismatch_skips_run(tmp_path: Path) -> None:
+    """mismatch хеша в sandbox: runner.run НЕ вызывается, passed=False,
+    статус needs_manual_review (решение 5 этапа 10.1)."""
+    (tmp_path / "main.py").write_text("print(1)\n", encoding="utf-8")
+    state = _state(
+        manager_plan=_plan(),
+        artifacts=[
+            Artifact(
+                path="main.py",
+                action="created",
+                size_bytes=9,
+                sha256=hashlib.sha256(b"other-bytes").hexdigest(),
+            )
+        ],
+    )
+    runner = FakeSandboxRunner(result=SandboxResult(ok=True, exit_code=0, stdout="", stderr=""))
+    update = nd.make_sandbox_node(runner, tmp_path, 30)(state)
+
+    assert runner.calls == [], "запуск с подменённым файлом запрещён"
+    assert update["status"] == "needs_manual_review"
+    [check] = update["test_results"]
+    assert check.kind == "sandbox"
+    assert check.passed is False
+    assert "content hash mismatch" in check.details
+
+
+def test_sandbox_mismatch_returns_only_new_warnings(tmp_path: Path) -> None:
+    """Ветка mismatch возвращает ТОЛЬКО новые warnings (ЭТАП 10.2).
+
+    Раньше в update клалась КОПИЯ state['warnings'], а редьюсер — operator.add:
+    после применения каждый уже существовавший warning задвоился бы.
+    """
+    (tmp_path / "main.py").write_text("print(1)\n", encoding="utf-8")
+    old_warning = "tool iteration cap reached; forced static check"
+    state = _state(
+        manager_plan=_plan(),
+        warnings=[old_warning],
+        artifacts=[
+            Artifact(
+                path="main.py",
+                action="created",
+                size_bytes=9,
+                sha256=hashlib.sha256(b"other-bytes").hexdigest(),
+            )
+        ],
+    )
+    runner = FakeSandboxRunner(result=SandboxResult(ok=True, exit_code=0, stdout="", stderr=""))
+    update = nd.make_sandbox_node(runner, tmp_path, 30)(state)
+
+    assert old_warning not in update["warnings"], "старые warnings в update попасть не должны"
+    merged = operator.add(list(state["warnings"]), update["warnings"])
+    assert merged.count(old_warning) == 1, f"после operator.add дублей быть не должно: {merged}"
+
+
+def test_sandbox_matching_hash_runs_normally(tmp_path: Path) -> None:
+    """Хеш совпадает -> runner.run вызывается как раньше (regression guard)."""
+    content = "print(1)\n"
+    (tmp_path / "main.py").write_bytes(content.encode())
+    state = _state(
+        manager_plan=_plan(),
+        artifacts=[
+            Artifact(
+                path="main.py",
+                action="created",
+                size_bytes=len(content),
+                sha256=hashlib.sha256(content.encode()).hexdigest(),
+            )
+        ],
+    )
+    runner = FakeSandboxRunner(result=SandboxResult(ok=True, exit_code=0, stdout="1", stderr=""))
+    update = nd.make_sandbox_node(runner, tmp_path, 30)(state)
+
+    assert len(runner.calls) == 1
+    assert update["errors"] == []
+    [check] = update["test_results"]
+    assert check.passed is True
+
+
+def test_static_missing_file_with_recorded_hash_is_mismatch(tmp_path: Path) -> None:
+    """Файл исчез (или symlink/выход) -> проверка невозможна = mismatch (fail closed)."""
+    state = _state(
+        manager_plan=_plan(),
+        artifacts=[
+            Artifact(
+                path="main.py",
+                action="created",
+                size_bytes=9,
+                sha256=hashlib.sha256(b"print(1)\n").hexdigest(),
+            )
+        ],
+    )
+    update = nd.make_static_check_node(tmp_path, 8)(state)
+
+    assert any("content hash mismatch" in e for e in update["errors"])
+    # У этого пути expected-артефакт; «file not found» даёт основной шаг
+    # (1) проверки, а расхождение хеша — второй (поищем среди всех ошибок).
+    assert any("actual none" in e for e in update["errors"] if "hash mismatch" in e)
+
+
+class _NoHashWriteTool(WriteFileTool):
+    """WriteFileTool, который НЕ возвращает sha256 (имитация старого инструмента)."""
+
+    def _run(self, path: str, content: str) -> str:  # noqa: D102
+        result = super()._run(path, content)
+        data = json.loads(result)
+        data.pop("sha256", None)
+        return json.dumps(data, ensure_ascii=False)
+
+
+def test_tools_missing_hash_from_tool_is_not_silent(tmp_path: Path) -> None:
+    """Инструмент не вернул хеш: ОДИН ToolMessage на вызов, а предупреждение
+    о целостности даёт static_check (ЭТАП 10.2).
+
+    До 10.2 узел добавлял ВТОРОЙ ToolMessage с тем же tool_call_id — это
+    ломает контракт langchain (один ответ на один вызов) и дублирует
+    предупреждение. Теперь единственный источник — warning static_check.
+    """
+    write = _NoHashWriteTool(work_dir=tmp_path)
+    registry = _registry(("write_file", "local_write", write))
+    state = _tools_state(
+        messages=[_ai_with_calls(_tool_call("write_file", {"path": "m.py", "content": "x"}))]
+    )
+    update = nd.make_tools_node(registry)(state)
+
+    [artifact] = update["artifacts"]
+    assert artifact.sha256 is None, "хеша нет — поле остаётся None"
+    # РОВНО ОДИН ToolMessage на каждый tool_call_id (не два).
+    call_ids = [m.tool_call_id for m in update["messages"]]
+    assert call_ids == ["c1"], f"ожидался один ответ на вызов, получено {call_ids}"
+
+    # Целостность не проверена — об этом сообщает static_check, а не tools_node.
+    static_state = _state(
+        manager_plan=_plan(expected_artifacts=["m.py"]),
+        artifacts=list(update["artifacts"]),
+    )
+    static_update = nd.make_static_check_node(tmp_path, 8)(static_state)
+    assert static_update["errors"] == []
+    assert any("no recorded sha256" in w for w in static_update["warnings"])
 
 
 def test_tools_output_truncated() -> None:
@@ -808,8 +1071,11 @@ def test_static_tool_cap_warning_accumulates(tmp_path: Path) -> None:
     )
     update = nd.make_static_check_node(tmp_path, 8)(state)
 
+    # ЭТАП 10.1: узел возвращает ЧАСТИЧНОЕ обновление warnings — только
+    # новые (уже существующие из state не дублируются); после применения
+    # редьюсера operator.add прежнее предупреждение остаётся на месте.
     assert update["warnings"] == [nd.TOOL_CAP_WARNING]
-    merged = _apply(state["warnings"], update["warnings"])
+    merged = _apply(list(state["warnings"]), update["warnings"])
     assert merged == ["предыдущее предупреждение", nd.TOOL_CAP_WARNING]
 
 
@@ -1024,13 +1290,25 @@ def test_finalize_status_needs_manual_review_kept() -> None:
     Сценарий модели НЕПУСТОЙ: пустой сценарий бросает AssertionError до
     инкремента ``calls``, поэтому вызов модели оставался бы невидимым для
     проверки ``calls == 0`` (дыра, найденная откат-проверкой).
+
+    ЭТАП 10.2: в state лежит ПРОВАЛЕННЫЙ sandbox CheckResult (mismatch хеша)
+    и непустые errors — finalize не должен ни превратить статус в ``done``,
+    ни вызвать final_review.
     """
     model = ScriptedChatModel(scripted=[_verdict(True)])
     update = nd.make_finalize_node(_manager(model), True)(
-        _state(status="needs_manual_review", manager_plan=_plan())
+        _state(
+            status="needs_manual_review",
+            manager_plan=_plan(),
+            errors=["main.py: content hash mismatch (recorded a, actual b)"],
+            test_results=[
+                CheckResult(name="sandbox", kind="sandbox", passed=False, attempt=1, details="bad")
+            ],
+        )
     )
 
     assert update == {}
+    assert update.get("status") != "done", "needs_manual_review не должен стать done"
     assert model.calls == 0, "final_review не должен вызываться"
 
 

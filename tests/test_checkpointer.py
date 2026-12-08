@@ -202,6 +202,27 @@ def test_roundtrip_happy_path_keeps_types(tmp_path: Path) -> None:
     assert values["status"] == state["status"] == "done"
 
 
+def test_serde_roundtrip_artifact_with_sha256(tmp_path: Path) -> None:
+    """ЭТАП 10.1: Artifact с ЗАПОЛНЕННЫМ sha256 переживает round-trip."""
+    import hashlib
+
+    digest = hashlib.sha256(b"print('hi')\n").hexdigest()
+    state, compiled = _happy_state(tmp_path, make_checkpointer())
+    config = run_config(3, 8, "happy")
+
+    # Прогон через write_file оставляет sha256 заполненным (этап 10.1).
+    values = compiled.get_state(config).values
+    assert values["artifacts"][0].sha256 == digest, "хеш из инструмента дошёл до state"
+
+    # Прямой round-trip serde: артефакт с sha256 сохраняет его без потерь.
+    artifact = Artifact(path="main.py", action="created", size_bytes=12, sha256=digest)
+    serde = make_serde()
+    back = serde.loads_typed(serde.dumps_typed([artifact]))
+    assert isinstance(back[0], Artifact)
+    assert back[0].sha256 == digest
+    assert back[0] == artifact
+
+
 # ---------------------------------------------------------------------------
 # Round-trip: худший прогон
 # ---------------------------------------------------------------------------

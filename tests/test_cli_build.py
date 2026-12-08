@@ -103,7 +103,13 @@ def test_build_compiled_wires_settings_and_real_checkpointer(
 
     db = tmp_path / "runs.db"
     settings = config.get_settings()
-    compiled, checkpointer = _build_compiled(settings, db_path=db, human_review=False)
+    # ЭТАП 10.2: work_dir — ОБЯЗАТЕЛЬНЫЙ keyword-параметр (без отката на
+    # settings.WORK_DIR): прогон всегда работает в своём каталоге.
+    run_work_dir = tmp_path / "work" / "build-1"
+    run_work_dir.mkdir(parents=True)
+    compiled, checkpointer = _build_compiled(
+        settings, db_path=db, human_review=False, work_dir=run_work_dir
+    )
 
     # 1) Модели: обе роли, режим из настроек доехал до менеджера.
     assert [role for role, _mode in model_calls] == ["manager", "worker"]
@@ -150,5 +156,10 @@ def test_build_compiled_does_not_create_db_without_key(tmp_path: Path) -> None:
 
     db = tmp_path / "runs.db"
     with pytest.raises(MissingApiKeyError):
-        _build_compiled(config.get_settings(), db_path=db, human_review=False)
+        _build_compiled(
+            config.get_settings(),
+            db_path=db,
+            human_review=False,
+            work_dir=tmp_path / "work" / "nokey",
+        )
     assert not db.exists()

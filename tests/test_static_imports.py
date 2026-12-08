@@ -220,6 +220,7 @@ def test_graph_nodes_allowed_imports_only() -> None:
     allowed_prefixes = (
         "__future__",
         "json",
+        "hashlib",
         "collections",
         "pathlib",
         "typing",
